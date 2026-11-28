@@ -4847,6 +4847,9 @@ private fun saveRouterRoutes(
     prefs.edit().putString("routes", text).apply()
 }
 
+/** Alto al que se pide la vista previa del router: calidad reducida a propósito. */
+private const val ROUTER_PREVIEW_HEIGHT = 360
+
 /**
  * Router NDI: toma fuentes de la red y las vuelve a anunciar con nombre propio.
  *
@@ -4930,7 +4933,7 @@ private fun RouterTab(onMenu: () -> Unit) {
         onDispose { routes.forEach { it.stop() } }
     }
     // La ventana sigue a la salida elegida: si cambia su fuente, se reabre.
-    LaunchedEffect(active, previewSource?.fullName) {
+    LaunchedEffect(active, previewSource?.fullName, previewSource?.url) {
         previewer.stop()
         previewFrame = null
         previewStats = StreamStats()
@@ -4939,7 +4942,10 @@ private fun RouterTab(onMenu: () -> Unit) {
             scope = scope,
             source = source,
             audioEnabled = { false },
-            maxHeight = { 540 },
+            // Calidad reducida: el flujo proxy de NDI (no solo el reescalado local)
+            // y un alto de 360 p, como la vista previa de NDI Router.
+            lowBandwidth = true,
+            maxHeight = { ROUTER_PREVIEW_HEIGHT },
             onFrame = { bitmap ->
                 previewFrame = bitmap
                 previewSeq++
@@ -5011,6 +5017,11 @@ private fun RouterTab(onMenu: () -> Unit) {
                     ) { active = index }
                 }
             }
+            Text(
+                "Calidad reducida (proxy NDI) · sigue a la salida elegida",
+                style = MaterialTheme.typography.labelSmall,
+                color = NdiGlass.Muted
+            )
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -5056,10 +5067,11 @@ private fun RouterTab(onMenu: () -> Unit) {
                             .padding(8.dp)
                     )
                     Text(
-                        (previewSource?.name ?: "Sin fuente") +
+                        "Salida ${active + 1} · " +
+                            (previewSource?.name ?: "sin fuente") +
                             if (previewStats.width > 0) {
                                 " · ${previewStats.width}×${previewStats.height} · " +
-                                    "${String.format("%.1f", previewStats.fps)} fps"
+                                    "${String.format("%.1f", previewStats.fps)} fps · reducida"
                             } else {
                                 ""
                             },
