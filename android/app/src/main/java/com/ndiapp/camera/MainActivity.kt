@@ -4788,6 +4788,15 @@ private fun RouterTab(onMenu: () -> Unit) {
     var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
     var active by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // IPs extra del descubrimiento: mismas prefs que Monitor para que el
+    // buscador compartido vea una sola configuración.
+    val discoveryPrefs = remember {
+        context.getSharedPreferences("ndi_monitor", Context.MODE_PRIVATE)
+    }
+    var extraIps by remember {
+        mutableStateOf(discoveryPrefs.getString("extra_ips", "").orEmpty())
+    }
+    var extraIpsDraft by remember { mutableStateOf(extraIps) }
 
     val startRoute: (Int, NdiSource, String) -> Unit = { index, source, rawName ->
         val name = rawName.trim().ifBlank { defaultRouteName(index) }
@@ -4834,6 +4843,8 @@ private fun RouterTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
+        // Las IPs extra guardadas entran antes de crear el finder.
+        NdiDiscovery.configure(extraIps)
         NdiDiscovery.start()
         // Las salidas que ya tenían fuente vuelven al aire solas al abrir la app.
         names.indices.forEach { index ->
@@ -5028,6 +5039,61 @@ private fun RouterTab(onMenu: () -> Unit) {
                 Text(
                     net.label + " · multicast " +
                         if (net.multicast) "activo" else "apagado",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel {
+                Text(
+                    "Descubrimiento",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
+                        "equipos de otra subred, de otra placa de red o un servidor " +
+                        "Discovery. Se comparte con la pestaña Monitor.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (extraIpsDraft.isEmpty()) {
+                            Text(
+                                "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
+                                fontSize = 11.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = extraIpsDraft,
+                            onValueChange = { extraIpsDraft = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = NdiGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                NdiGlass.BlueBright
+                            )
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassChip("Buscar ahí", false, extraIpsDraft != extraIps) {
+                        extraIps = extraIpsDraft
+                        discoveryPrefs.edit().putString("extra_ips", extraIps).apply()
+                        NdiDiscovery.configure(extraIps)
+                    }
+                }
+                Text(
+                    "Separá las direcciones con comas.",
                     style = MaterialTheme.typography.labelSmall,
                     color = NdiGlass.Muted
                 )
