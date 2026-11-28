@@ -4684,7 +4684,9 @@ private fun RouterTab(onMenu: () -> Unit) {
             }.toTypedArray()
         )
     }
-    val infos = remember { mutableStateListOf(*List(saved.size) { RouteInfo() }) }
+    val infos = remember {
+        mutableStateListOf(*List(saved.size) { RouteInfo() }.toTypedArray())
+    }
     var sources by remember { mutableStateOf(emptyList<NdiSource>()) }
     var net by remember { mutableStateOf(LocalNetwork(false, "", false)) }
     var active by remember { mutableIntStateOf(0) }
