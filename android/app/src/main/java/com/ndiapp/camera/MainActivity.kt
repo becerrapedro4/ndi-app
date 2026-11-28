@@ -362,7 +362,7 @@ private fun setSystemBarsVisible(activity: Activity?, visible: Boolean) {
     }
 }
 
-private enum class Screen { CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, MIXER, SRT }
+private enum class Screen { HOME, CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, MIXER, SRT }
 
 /** Cámara USB conectada con la app ya abierta: lleva al visor de esa fuente. */
 private val usbAttachSignal = mutableIntStateOf(0)
@@ -398,11 +398,25 @@ private fun AppRoot() {
             when {
                 openedFromUsb -> Screen.UVC
                 openedFromMedia -> Screen.MULTIMEDIA
-                else -> Screen.CAMERA
+                else -> Screen.HOME
             }
         )
     }
     val camera = remember { CameraUi(context.applicationContext) }
+
+    /** Cambia de pantalla cuidando que la cámara siga emitiendo donde corresponde. */
+    val open: (Screen) -> Unit = { target ->
+        screen = target
+        if (target == Screen.CAMERA) {
+            camera.session.previewVisible = true
+            camera.previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        } else {
+            // La cámara sigue abierta mientras haya una salida en vivo: así NDI y
+            // SRT no se cortan al abrir el monitor ni otra pestaña.
+            camera.session.previewVisible = false
+            if (!camera.running && !camera.srtTxRunning) camera.stopPreview()
+        }
+    }
 
     // Permiso USB: apenas se conecta la cámara la app pide el acceso, aunque no
     // se esté en la pestaña Cámara USB. Si no se pide, el sistema no muestra el
@@ -455,16 +469,7 @@ private fun AppRoot() {
                 screen = screen,
                 version = camera.version,
                 onSelect = { target ->
-                    screen = target
-                    if (target == Screen.CAMERA) {
-                        camera.session.previewVisible = true
-                        camera.previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-                    } else {
-                        // La cámara sigue abierta mientras haya una salida en vivo:
-                        // así NDI y SRT no se cortan al abrir el monitor ni otra pestaña.
-                        camera.session.previewVisible = false
-                        if (!camera.running && !camera.srtTxRunning) camera.stopPreview()
-                    }
+                    open(target)
                     scope.launch { drawerState.close() }
                 }
             )
@@ -472,6 +477,10 @@ private fun AppRoot() {
     ) {
         Box(Modifier.fillMaxSize()) {
             when (screen) {
+                Screen.HOME -> ToolsHome(
+                    onOpen = open,
+                    onMenu = { scope.launch { drawerState.open() } }
+                )
                 Screen.CAMERA -> CameraScreen(
                     camera = camera,
                     lifecycleOwner = lifecycleOwner,
@@ -1238,7 +1247,7 @@ private fun CameraUi.restart(lifecycleOwner: LifecycleOwner) {
     }, 280)
 }
 
-private fun sessionNdiName(): String = "NDI App"
+private fun sessionNdiName(): String = "NDI For Android"
 
 // ---------------------------------------------------------------- cámara ----
 
@@ -1375,7 +1384,7 @@ private fun CameraScreen(
             Text("Permisos necesarios", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
             Text(
-                "NDI App necesita la cámara y el micrófono para crear la fuente NDI.",
+                "NDI For Android necesita la cámara y el micrófono para crear la fuente NDI.",
                 color = NdiGlass.Muted
             )
             Spacer(Modifier.height(16.dp))
@@ -2768,6 +2777,425 @@ private fun VerticalZoom(
     }
 }
 
+// ------------------------------------------------------------ launcher -----
+
+/** Icono de una tarjeta del launcher, dibujado en Canvas (sin assets). */
+private enum class ToolGlyph { CAMERA, MONITOR, SCREEN, AUDIO, MEDIA, USB, MIXER, SRT }
+
+private data class ToolEntry(
+    val title: String,
+    val subtitle: String,
+    val glyph: ToolGlyph,
+    val accent: Color,
+    val screen: Screen
+)
+
+// Acentos por herramienta: sirven para reconocer la tarjeta de un vistazo, sin
+// competir con los estados de tally (verde/rojo se reservan a señal y al aire).
+private val ToolBlue = Color(0xFF3E9BFF)
+private val ToolGreen = Color(0xFF54E0A1)
+private val ToolAmber = Color(0xFFFFC56B)
+private val ToolCyan = Color(0xFF55D8EF)
+private val ToolViolet = Color(0xFFB79BFF)
+private val ToolRose = Color(0xFFFF9F6B)
+
+/** Las seis herramientas de la suite, en el orden de la documentación de NDI. */
+private val toolEntries = listOf(
+    ToolEntry(
+        "Cámara NDI",
+        "El teléfono como fuente de video y audio por la red",
+        ToolGlyph.CAMERA, ToolBlue, Screen.CAMERA
+    ),
+    ToolEntry(
+        "Monitor NDI",
+        "Ver y escuchar cualquier fuente de la red",
+        ToolGlyph.MONITOR, ToolGreen, Screen.MONITOR
+    ),
+    ToolEntry(
+        "Screencast NDI",
+        "Compartir la pantalla con el audio del sistema",
+        ToolGlyph.SCREEN, ToolAmber, Screen.SCREEN
+    ),
+    ToolEntry(
+        "Audio NDI",
+        "Micrófono o archivo como fuente de solo audio",
+        ToolGlyph.AUDIO, ToolCyan, Screen.AUDIO
+    ),
+    ToolEntry(
+        "Multimedia NDI",
+        "Videos, fotos y listas emitidas por NDI",
+        ToolGlyph.MEDIA, ToolViolet, Screen.MULTIMEDIA
+    ),
+    ToolEntry(
+        "Cámara UVC NDI",
+        "Una capturadora USB como fuente NDI",
+        ToolGlyph.USB, ToolRose, Screen.UVC
+    )
+)
+
+/** Pantalla de inicio: las tarjetas de las seis herramientas. */
+@Composable
+private fun ToolsHome(onOpen: (Screen) -> Unit, onMenu: () -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Herramientas",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "NDI For Android",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                color = NdiGlass.Text
+            )
+            Text(
+                "Emitir, monitorear y capturar sobre la misma red, sin cables ni capturadoras.",
+                fontSize = 13.sp,
+                color = NdiGlass.Muted,
+                lineHeight = 18.sp
+            )
+
+            toolEntries.chunked(2).forEach { pair ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    pair.forEach { entry ->
+                        ToolTile(entry, Modifier.weight(1f)) { onOpen(entry.screen) }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+
+            Text(
+                "Más",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.sp,
+                color = NdiGlass.Muted.copy(alpha = 0.8f),
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                HomeLink(
+                    "Mezclador",
+                    "Dos entradas, CUT y fade",
+                    ToolGlyph.MIXER,
+                    NdiGlass.BlueBright,
+                    Modifier.weight(1f)
+                ) { onOpen(Screen.MIXER) }
+                HomeLink(
+                    "Salida SRT",
+                    "La cámara por SRT",
+                    ToolGlyph.SRT,
+                    Color(0xFFFF8A3D),
+                    Modifier.weight(1f)
+                ) { onOpen(Screen.SRT) }
+            }
+
+            Text(
+                "NDI® es una marca registrada de Vizrt NDI AB. Esta app no está afiliada a " +
+                    "Vizrt ni a la suite NDI Tools.",
+                fontSize = 11.sp,
+                color = NdiGlass.Muted.copy(alpha = 0.75f),
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+    }
+}
+
+/** Tarjeta de una herramienta: icono con acento, nombre y para qué sirve. */
+@Composable
+private fun ToolTile(entry: ToolEntry, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Column(
+        modifier
+            .heightIn(min = 136.dp)
+            .glassSurface(
+                shape = RoundedCornerShape(20.dp),
+                tint = entry.accent,
+                fillAlpha = 0.10f,
+                strokeAlpha = 0.30f,
+                elevation = 8
+            )
+            .clickable { onClick() }
+            .padding(14.dp)
+    ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(entry.accent.copy(alpha = 0.16f))
+                .border(
+                    1.dp,
+                    entry.accent.copy(alpha = 0.38f),
+                    RoundedCornerShape(12.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.size(20.dp)) { drawToolGlyph(entry.glyph, entry.accent) }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            entry.title,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = NdiGlass.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            entry.subtitle,
+            fontSize = 11.5.sp,
+            lineHeight = 15.sp,
+            color = NdiGlass.Muted,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Acceso secundario del launcher: herramienta fuera de la suite oficial. */
+@Composable
+private fun HomeLink(
+    title: String,
+    subtitle: String,
+    glyph: ToolGlyph,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier
+            .glassSurface(
+                shape = RoundedCornerShape(16.dp),
+                tint = Color.White,
+                fillAlpha = 0.07f,
+                strokeAlpha = 0.18f,
+                elevation = 4
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Canvas(Modifier.size(18.dp)) { drawToolGlyph(glyph, accent) }
+        Spacer(Modifier.width(9.dp))
+        Column {
+            Text(
+                title,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = NdiGlass.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                subtitle,
+                fontSize = 10.5.sp,
+                color = NdiGlass.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** Glifos de línea de las tarjetas. Todo se dibuja: la app no lleva iconos extra. */
+private fun DrawScope.drawToolGlyph(glyph: ToolGlyph, color: Color) {
+    val w = size.width
+    val h = size.height
+    val line = Stroke(width = (w * 0.09f).coerceAtLeast(1.2f), cap = StrokeCap.Round)
+    val thin = Stroke(width = (w * 0.07f).coerceAtLeast(1f), cap = StrokeCap.Round)
+    when (glyph) {
+        ToolGlyph.CAMERA -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.04f, h * 0.20f),
+                size = Size(w * 0.92f, h * 0.58f),
+                cornerRadius = CornerRadius(w * 0.14f),
+                style = line
+            )
+            drawCircle(color, radius = w * 0.15f, center = Offset(w * 0.5f, h * 0.49f), style = line)
+            drawLine(
+                color,
+                Offset(w * 0.24f, h * 0.90f),
+                Offset(w * 0.76f, h * 0.90f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.MONITOR -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.04f, h * 0.12f),
+                size = Size(w * 0.92f, h * 0.62f),
+                cornerRadius = CornerRadius(w * 0.10f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.5f, h * 0.74f),
+                Offset(w * 0.5f, h * 0.90f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.28f, h * 0.92f),
+                Offset(w * 0.72f, h * 0.92f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.SCREEN -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.06f, h * 0.10f),
+                size = Size(w * 0.88f, h * 0.72f),
+                cornerRadius = CornerRadius(w * 0.10f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.36f, h * 0.46f),
+                Offset(w * 0.64f, h * 0.46f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.5f, h * 0.30f),
+                Offset(w * 0.5f, h * 0.62f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.AUDIO -> {
+            val bars = listOf(0.42f, 0.72f, 0.98f, 0.64f)
+            bars.forEachIndexed { index, height ->
+                val x = w * (0.18f + index * 0.22f)
+                drawLine(
+                    color,
+                    Offset(x, h * 0.5f - h * height * 0.34f),
+                    Offset(x, h * 0.5f + h * height * 0.34f),
+                    strokeWidth = thin.width,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+        ToolGlyph.MEDIA -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.06f, h * 0.14f),
+                size = Size(w * 0.88f, h * 0.72f),
+                cornerRadius = CornerRadius(w * 0.12f),
+                style = line
+            )
+            val play = Path().apply {
+                moveTo(w * 0.42f, h * 0.34f)
+                lineTo(w * 0.42f, h * 0.66f)
+                lineTo(w * 0.66f, h * 0.5f)
+                close()
+            }
+            drawPath(play, color)
+        }
+        ToolGlyph.USB -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.30f, h * 0.52f),
+                size = Size(w * 0.40f, h * 0.34f),
+                cornerRadius = CornerRadius(w * 0.08f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.40f, h * 0.52f),
+                Offset(w * 0.40f, h * 0.34f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.60f, h * 0.52f),
+                Offset(w * 0.60f, h * 0.34f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.30f, h * 0.20f),
+                Offset(w * 0.70f, h * 0.20f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.50f, h * 0.86f),
+                Offset(w * 0.50f, h * 0.96f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.MIXER -> {
+            drawLine(
+                color,
+                Offset(w * 0.10f, h * 0.30f),
+                Offset(w * 0.90f, h * 0.30f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawCircle(color, radius = w * 0.11f, center = Offset(w * 0.34f, h * 0.30f), style = line)
+            drawLine(
+                color,
+                Offset(w * 0.10f, h * 0.72f),
+                Offset(w * 0.90f, h * 0.72f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawCircle(color, radius = w * 0.11f, center = Offset(w * 0.66f, h * 0.72f), style = line)
+        }
+        ToolGlyph.SRT -> {
+            drawCircle(color, radius = w * 0.09f, center = Offset(w * 0.22f, h * 0.78f))
+            drawArc(
+                color = color,
+                startAngle = 270f,
+                sweepAngle = 90f,
+                useCenter = false,
+                topLeft = Offset(w * 0.05f, h * 0.14f),
+                size = Size(w * 0.60f, h * 0.70f),
+                style = line
+            )
+            drawArc(
+                color = color,
+                startAngle = 270f,
+                sweepAngle = 90f,
+                useCenter = false,
+                topLeft = Offset(w * 0.22f, h * 0.34f),
+                size = Size(w * 0.72f, h * 0.50f),
+                style = line
+            )
+        }
+    }
+}
+
 // ------------------------------------------------------------------ menú ----
 
 @Composable
@@ -2793,12 +3221,12 @@ private fun MenuSheet(
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text(
-                        "NDI App",
+                        "NDI For Android",
                         style = MaterialTheme.typography.titleMedium,
                         color = NdiGlass.Text
                     )
                     Text(
-                        if (version.isBlank()) "Cámara y pantalla NDI" else "SDK $version",
+                        if (version.isBlank()) "Herramientas NDI" else "NDI $version",
                         style = MaterialTheme.typography.labelSmall,
                         color = NdiGlass.Muted
                     )
@@ -2815,6 +3243,12 @@ private fun MenuSheet(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
+                MenuEntry(
+                    icon = DockIcon.GRID,
+                    title = "Inicio",
+                    subtitle = "Las herramientas de la suite",
+                    selected = screen == Screen.HOME
+                ) { onSelect(Screen.HOME) }
                 MenuEntry(
                     icon = DockIcon.HIDE,
                     title = "Monitor NDI",
@@ -3337,7 +3771,7 @@ private fun ScreenTab(onMenu: () -> Unit) {
                     color = NdiGlass.Muted
                 )
                 Text(
-                    "La fuente aparece como «NDI App Pantalla».",
+                    "La fuente aparece como «NDI For Android Pantalla».",
                     style = MaterialTheme.typography.bodySmall,
                     color = NdiGlass.Muted
                 )
@@ -4315,7 +4749,7 @@ private fun MixerTab(
                 program = GlCompositor.INPUT_A
                 preview = GlCompositor.INPUT_A
                 status = if (ok) {
-                    "Programa al aire: «NDI App (Mezcla)» · audio A+B"
+                    "Programa al aire: «NDI For Android (Mezcla)» · audio A+B"
                 } else {
                     "No se pudo arrancar la mezcla"
                 }
@@ -4625,7 +5059,7 @@ private fun MixerTab(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "${camera.fps} fps · NDI App (Mezcla)",
+                        "${camera.fps} fps · NDI For Android (Mezcla)",
                         fontSize = 10.sp,
                         color = MixerStyle.Muted
                     )
@@ -5712,7 +6146,7 @@ private fun AudioTab(onMenu: () -> Unit) {
                 status = "Este dispositivo no permite capturar audio del sistema"
             }
         } else if (target == 0) {
-            running = source.startMicrophone("NDI App Audio")
+            running = source.startMicrophone("NDI For Android Audio")
             if (!running) status = "No se pudo iniciar la fuente de audio"
         }
     }
@@ -5829,7 +6263,7 @@ private fun AudioTab(onMenu: () -> Unit) {
                                     status = "Concede el micrófono para enviar audio"
                                     audioPermission.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
-                                    val name = "NDI App Audio"
+                                    val name = "NDI For Android Audio"
                                     running = if (mode == 0) {
                                         source.startMicrophone(name)
                                     } else {
@@ -5944,7 +6378,7 @@ private fun MediaTab(onMenu: () -> Unit) {
             bindPlayer()
             sending = player.start(
                 playlist,
-                "NDI App Multimedia",
+                "NDI For Android Multimedia",
                 if (current >= 0) current else 0
             )
             player.setExtraRotation(rotation)
@@ -5984,7 +6418,7 @@ private fun MediaTab(onMenu: () -> Unit) {
         playlist = playlist + added
         bindPlayer()
         val from = if (current >= 0) current else 0
-        sending = player.start(playlist, "NDI App Multimedia", from)
+        sending = player.start(playlist, "NDI For Android Multimedia", from)
         player.setExtraRotation(rotation)
         status = if (sending) {
             "Reproduciendo «${added.first().name}»"
@@ -6183,7 +6617,7 @@ private fun MediaTab(onMenu: () -> Unit) {
                                             bindPlayer()
                                             sending = player.start(
                                                 playlist,
-                                                "NDI App Multimedia",
+                                                "NDI For Android Multimedia",
                                                 index
                                             )
                                             player.setExtraRotation(rotation)
@@ -6435,7 +6869,7 @@ private fun UvcTab(onMenu: () -> Unit) {
             return
         }
         source.onStatus = { status = it }
-        val started = source.start(target, "NDI App UVC (${target.product})", uvcHeight)
+        val started = source.start(target, "NDI For Android UVC (${target.product})", uvcHeight)
         active = if (started) target.deviceName else null
         if (!started) preview.clear()
         if (!started && status.isEmpty()) status = "No se pudo emitir la cámara"

@@ -52,7 +52,7 @@ class MixerEngine(private val context: Context) {
     private val audio = AudioMixer()
     private var microphone: AudioCapture? = null
     private var fps = 30
-    private var name = "NDI App (Mezcla)"
+    private var name = "NDI For Android (Mezcla)"
 
     private var previewBitmap: Bitmap? = null
     private var previewBuffer: ByteBuffer? = null

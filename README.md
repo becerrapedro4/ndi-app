@@ -1,4 +1,6 @@
-# NDI App (Android)
+# NDI For Android
+
+Fork de [ndi-app](https://github.com/becerrapedro4/ndi-app) reorganizado como suite de herramientas NDI con launcher propio.
 
 Fuente NDI para Android: cámara, pantalla, archivos multimedia, cámara USB (UVC), micrófono y
 audio del sistema. Incluye un monitor NDI con herramientas de campo (guías, medidor de nivel,

@@ -14,11 +14,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.ndiapp.camera"
+        applicationId = "com.ndiapp.tools"
         minSdk = 26
         targetSdk = 34
-        versionCode = 72
-        versionName = "1.15.28"
+        versionCode = 1
+        versionName = "1.0.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
