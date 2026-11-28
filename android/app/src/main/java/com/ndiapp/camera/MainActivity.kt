@@ -383,7 +383,7 @@ private fun setSystemBarsVisible(activity: Activity?, visible: Boolean) {
     }
 }
 
-private enum class Screen { HOME, CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, ROUTER }
+private enum class Screen { HOME, CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, ROUTER, DISCOVERY }
 
 /** Cámara USB conectada con la app ya abierta: lleva al visor de esa fuente. */
 private val usbAttachSignal = mutableIntStateOf(0)
@@ -512,6 +512,7 @@ private fun AppRoot() {
                 Screen.AUDIO -> AudioTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.MONITOR -> MonitorTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.ROUTER -> RouterTab(onMenu = { scope.launch { drawerState.open() } })
+                Screen.DISCOVERY -> DiscoveryTab(onMenu = { scope.launch { drawerState.open() } })
             }
 
             // Con la cámara al aire el resto de la app sigue usable: este aviso
@@ -2986,6 +2987,12 @@ private fun MenuSheet(
                     selected = screen == Screen.ROUTER
                 ) { onSelect(Screen.ROUTER) }
                 MenuEntry(
+                    icon = DockIcon.SETTINGS,
+                    title = "Descubrimiento",
+                    subtitle = "IPs extra y servidor NDI Discovery",
+                    selected = screen == Screen.DISCOVERY
+                ) { onSelect(Screen.DISCOVERY) }
+                MenuEntry(
                     icon = DockIcon.MEDIA,
                     title = "Captura UVC",
                     subtitle = "Cámara USB como fuente NDI",
@@ -3446,9 +3453,6 @@ private fun MonitorTab(onMenu: () -> Unit) {
         mutableStateOf(prefs.getStringSet("ips", emptySet())?.sorted().orEmpty())
     }
     var newIp by remember { mutableStateOf("") }
-    // IPs extra del buscador: otra subred, otra placa de red o un Discovery Server.
-    var extraIps by remember { mutableStateOf(prefs.getString("extra_ips", "").orEmpty()) }
-    var extraIpsDraft by remember { mutableStateOf(extraIps) }
     val openSource: (NdiSource) -> Unit = { chosen ->
         playing = chosen
         // 720p/540p piden además el flujo proxy: sin eso sólo bajarían los píxeles
@@ -3506,8 +3510,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        // Las IPs extra guardadas entran antes de crear el finder.
-        NdiDiscovery.configure(extraIps)
+        // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
         NdiDiscovery.start()
         while (true) {
             // Con datos móviles activos los sockets del proceso tienen que
@@ -3844,45 +3847,8 @@ private fun MonitorTab(onMenu: () -> Unit) {
                         }
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0x33FFFFFF))
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        ) {
-                            if (extraIpsDraft.isEmpty()) {
-                                Text(
-                                    "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
-                                    fontSize = 11.sp,
-                                    color = NdiGlass.Muted
-                                )
-                            }
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = extraIpsDraft,
-                                onValueChange = { extraIpsDraft = it },
-                                singleLine = true,
-                                textStyle = androidx.compose.ui.text.TextStyle(
-                                    color = NdiGlass.Text,
-                                    fontSize = 13.sp
-                                ),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
-                                    NdiGlass.BlueBright
-                                )
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        GlassChip("Buscar ahí", false, extraIpsDraft != extraIps) {
-                            extraIps = extraIpsDraft
-                            prefs.edit().putString("extra_ips", extraIps).apply()
-                            NdiDiscovery.configure(extraIps)
-                        }
-                    }
                     Text(
-                        "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
-                            "equipos de otra subred, de otra placa de red o un servidor " +
-                            "Discovery. Separá las direcciones con comas.",
+                        "Las IPs extra o el servidor NDI Discovery se configuran una sola vez para toda la app, en «Descubrimiento» (menú).",
                         style = MaterialTheme.typography.labelSmall,
                         color = NdiGlass.Muted
                     )
@@ -4713,6 +4679,130 @@ private fun MediaTab(onMenu: () -> Unit) {
     }
 }
 
+// -------------------------------------------------------- descubrimiento ---
+
+/**
+ * Descubrimiento global: las IPs extra o el servidor NDI Discovery son los
+ * mismos para toda la app, así que se configuran una sola vez acá y valen para
+ * Monitor, Router y cualquier otra herramienta que busque fuentes NDI.
+ */
+@Composable
+private fun DiscoveryTab(onMenu: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("ndi_monitor", Context.MODE_PRIVATE) }
+    var extraIps by remember { mutableStateOf(prefs.getString("extra_ips", "").orEmpty()) }
+    var extraIpsDraft by remember { mutableStateOf(extraIps) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+
+    LaunchedEffect(Unit) {
+        // Esta pestaña puede ser la primera que se abre: el buscador arranca acá.
+        NdiDiscovery.start()
+        while (true) {
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
+            MulticastLock.ensure(context)
+            net = withContext(Dispatchers.IO) { localNetwork(context) }
+            delay(1200)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Descubrimiento",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            GlassPanel {
+                Text(
+                    "Descubrimiento NDI",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
+                        "equipos de otra subred, de otra placa de red o un servidor " +
+                        "Discovery. La misma configuración se usa en Monitor, Router y " +
+                        "el resto de las herramientas NDI.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (extraIpsDraft.isEmpty()) {
+                            Text(
+                                "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
+                                fontSize = 11.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = extraIpsDraft,
+                            onValueChange = { extraIpsDraft = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = NdiGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                NdiGlass.BlueBright
+                            )
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassChip("Aplicar", false, extraIpsDraft != extraIps) {
+                        extraIps = extraIpsDraft
+                        prefs.edit().putString("extra_ips", extraIps).apply()
+                        NdiDiscovery.configure(extraIps)
+                    }
+                }
+                Text(
+                    "Separá las direcciones con comas. Dejá el campo vacío para usar " +
+                        "solo el descubrimiento mDNS de la red local.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Red local y multicast") {
+                Text(
+                    net.label + " · multicast " +
+                        if (net.multicast) "activo" else "apagado",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    "NDI sale por la placa local del teléfono —Wi-Fi, Ethernet por USB-C " +
+                        "o tethering USB— y no por los datos móviles. Si las fuentes no " +
+                        "aparecen, revisá que estén en la misma red y que el router no " +
+                        "aísle a los clientes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------- router --
 
 /** Estado visible de una salida del router. */
@@ -4788,15 +4878,6 @@ private fun RouterTab(onMenu: () -> Unit) {
     var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
     var active by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
-    // IPs extra del descubrimiento: mismas prefs que Monitor para que el
-    // buscador compartido vea una sola configuración.
-    val discoveryPrefs = remember {
-        context.getSharedPreferences("ndi_monitor", Context.MODE_PRIVATE)
-    }
-    var extraIps by remember {
-        mutableStateOf(discoveryPrefs.getString("extra_ips", "").orEmpty())
-    }
-    var extraIpsDraft by remember { mutableStateOf(extraIps) }
     // Ventana de vista previa del router: muestra la fuente asignada a la
     // salida elegida, como el preview de NDI Router.
     val previewer = remember { NdiReceiverController() }
@@ -4871,8 +4952,7 @@ private fun RouterTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        // Las IPs extra guardadas entran antes de crear el finder.
-        NdiDiscovery.configure(extraIps)
+        // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
         NdiDiscovery.start()
         // Las salidas que ya tenían fuente vuelven al aire solas al abrir la app.
         names.indices.forEach { index ->
@@ -5161,62 +5241,6 @@ private fun RouterTab(onMenu: () -> Unit) {
                     color = NdiGlass.Muted
                 )
             }
-
-            GlassPanel {
-                Text(
-                    "Descubrimiento",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = NdiGlass.Text
-                )
-                Text(
-                    "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
-                        "equipos de otra subred, de otra placa de red o un servidor " +
-                        "Discovery. Se comparte con la pestaña Monitor.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NdiGlass.Muted
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0x33FFFFFF))
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        if (extraIpsDraft.isEmpty()) {
-                            Text(
-                                "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
-                                fontSize = 11.sp,
-                                color = NdiGlass.Muted
-                            )
-                        }
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = extraIpsDraft,
-                            onValueChange = { extraIpsDraft = it },
-                            singleLine = true,
-                            textStyle = androidx.compose.ui.text.TextStyle(
-                                color = NdiGlass.Text,
-                                fontSize = 13.sp
-                            ),
-                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
-                                NdiGlass.BlueBright
-                            )
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    GlassChip("Buscar ahí", false, extraIpsDraft != extraIps) {
-                        extraIps = extraIpsDraft
-                        discoveryPrefs.edit().putString("extra_ips", extraIps).apply()
-                        NdiDiscovery.configure(extraIps)
-                    }
-                }
-                Text(
-                    "Separá las direcciones con comas.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NdiGlass.Muted
-                )
-            }
-
             notice?.let { message ->
                 StatusPill(
                     running = false,
