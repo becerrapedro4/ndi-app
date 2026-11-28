@@ -88,7 +88,7 @@ class NdiFinder {
 }
 
 /**
- * Descubrimiento continuo, compartido por el monitor y el mezclador.
+ * Descubrimiento continuo, compartido por el monitor y el router.
  *
  * Antes cada pestaña pedía fuentes cada 2,5 s con una espera corta: entre
  * consulta y consulta había dos segundos a ciegas y, si se reiniciaba el finder
@@ -230,7 +230,7 @@ class NdiReceiverController {
 
     /**
      * Cuadro RGBA tal como llega de la red, sin pasar por Bitmap. Lo usa el
-     * mezclador para subirlo a una textura GL mientras el búfer sigue válido.
+     * router para reenviarlo a su propia salida mientras el búfer sigue válido.
      */
     var onRgbaFrame: ((rgba: ByteArray, width: Int, height: Int) -> Unit)? = null
 
@@ -241,10 +241,10 @@ class NdiReceiverController {
         lowBandwidth: Boolean = false,
         /** Alto máximo del cuadro entregado a la UI; 0 deja el de la fuente. */
         maxHeight: () -> Int = { 0 },
-        /** null cuando sólo interesa el cuadro RGBA crudo (mezclador). */
+        /** null cuando sólo interesa el cuadro RGBA crudo (router). */
         onFrame: ((Bitmap) -> Unit)? = null,
         /**
-         * PCM recibido, para el mezclador de audio. Se llama desde el hilo de
+         * PCM recibido, para la salida del router. Se llama desde el hilo de
          * recepción y el búfer se reutiliza en el bloque siguiente: copiarlo si
          * se va a guardar.
          */
