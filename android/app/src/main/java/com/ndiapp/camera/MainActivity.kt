@@ -188,7 +188,12 @@ class MainActivity : ComponentActivity() {
         collectViewIntent(intent)
         enableMulticast()
         // Los datos móviles no pueden llevarse el multicast de NDI.
-        bindToWifi(this)
+        bindToLocalNetwork(this)
+        // Las IPs extra guardadas entran antes de que una pestaña cree el finder.
+        NdiDiscovery.configure(
+            getSharedPreferences("ndi_monitor", MODE_PRIVATE)
+                .getString("extra_ips", "").orEmpty()
+        )
         setContent {
             NdiAppTheme {
                 NdiBackdrop { AppRoot() }
@@ -243,82 +248,125 @@ private object MulticastLock {
 }
 
 /**
- * Fija los sockets del proceso a la Wi-Fi. Con datos móviles activos, Android
- * manda el multicast por la interfaz por defecto (la celular): el anuncio NDI
- * no llega a la LAN y el monitor solo encuentra las fuentes del propio telefono,
- * aunque la IP manual funcione por unicast.
+ * Fija los sockets del proceso a una red local. Con datos móviles activos,
+ * Android manda el multicast por la interfaz por defecto (la celular): el
+ * anuncio NDI no llega a la LAN y el monitor solo encuentra las fuentes del
+ * propio telefono, aunque la IP manual funcione por unicast.
+ *
+ * Se acepta cualquier placa local —Wi-Fi, Ethernet por adaptador USB-C o
+ * tethering USB— y solo se fija cuando la red por defecto no es local. Antes se
+ * exigía Wi-Fi: con el telefono en una LAN por cable el proceso quedaba atado a
+ * una Wi-Fi ausente y las fuentes de esa red no aparecían.
  */
 private var boundNetwork: Network? = null
 
-private fun bindToWifi(context: Context): Boolean = runCatching {
+/** Placas que sirven para NDI: la LAN del telefono, sea por aire o por cable. */
+private fun isLocalTransport(caps: NetworkCapabilities?): Boolean = caps != null && (
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)
+    )
+
+private fun bindToLocalNetwork(context: Context): Boolean = runCatching {
     val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
-        as? ConnectivityManager
-    // Se prefiere la red activa: con varias redes Wi-Fi visibles (Wi-Fi Direct,
-    // Aware, una repetidora) recorrer allNetworks podía elegir otra y devolver
-    // "cambió la red" en cada vuelta, reiniciando la búsqueda sin parar.
-    val activeNetwork = manager?.activeNetwork
-    val activeIsWifi = activeNetwork != null && manager.getNetworkCapabilities(activeNetwork)
-        ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    val wifi = if (activeIsWifi) activeNetwork else manager?.allNetworks?.firstOrNull { network ->
-        manager.getNetworkCapabilities(network)
-            ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        as? ConnectivityManager ?: return@runCatching false
+    val active = manager.activeNetwork
+    // Si la red por defecto ya es local no hay que tocar nada: fijarla a otra
+    // tomaba mal las rutas y, con varias redes, reiniciaba la búsqueda sin parar.
+    if (isLocalTransport(active?.let { manager.getNetworkCapabilities(it) })) {
+        if (boundNetwork != null) {
+            manager.bindProcessToNetwork(null)
+            boundNetwork = null
+        }
+        return@runCatching false
+    }
+    val local = manager.allNetworks.firstOrNull { network ->
+        isLocalTransport(manager.getNetworkCapabilities(network))
     } ?: return@runCatching false
     // Rebindeár cada dos segundos movía las tomas de libndi bajo sus pies y la
     // hacía caer al volver a buscar fuentes: sólo se cambia si cambió la red.
-    if (boundNetwork == wifi) return@runCatching false
-    manager.bindProcessToNetwork(wifi)
-    boundNetwork = wifi
+    if (boundNetwork == local) return@runCatching false
+    manager.bindProcessToNetwork(local)
+    boundNetwork = local
     true
 }.getOrDefault(false)
 
-/** Fija los sockets a la Wi-Fi y rehace el finder si cambió la red. */
-private fun ensureWifiBinding(context: Context) {
-    if (bindToWifi(context)) NdiDiscovery.restart()
+/** Fija los sockets a una red local y rehace el finder si cambió la red. */
+private fun ensureLocalBinding(context: Context) {
+    if (bindToLocalNetwork(context)) NdiDiscovery.restart()
 }
 
 /**
- * Red por la que sale la emisión: sin Wi-Fi no hay NDI en la LAN. El
- * estado de multicast dice si Android esta entregando el anuncio mDNS de las
- * demas fuentes.
+ * Red por la que sale la emisión: sin una placa local (Wi-Fi o cable) no hay NDI
+ * en la LAN. El estado de multicast dice si Android esta entregando el anuncio
+ * mDNS de las demas fuentes.
  */
 private data class LocalNetwork(
-    val wifi: Boolean,
+    val local: Boolean,
+    val transport: String,
     val address: String,
     val multicast: Boolean
 ) {
     val label: String
-        get() = when {
-            !wifi -> "datos móviles (sin Wi-Fi: no hay red local)"
-            address.isBlank() -> "Wi-Fi sin dirección"
-            else -> "Wi-Fi $address"
+        get() {
+            if (!local) return "datos móviles (sin red local)"
+            val name = transport.ifBlank { "Red local" }
+            return if (address.isBlank()) "$name sin dirección" else "$name $address"
         }
 }
 
 private fun localNetwork(context: Context): LocalNetwork {
-    var wifi = false
+    var transport = ""
     var address = ""
     runCatching {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
-            as? ConnectivityManager
-        val active = manager?.activeNetwork
-        val caps = active?.let { manager.getNetworkCapabilities(it) }
-        wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }
-    runCatching {
-        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
-        for (nic in interfaces) {
-            for (entry in nic.inetAddresses) {
-                val ip = entry as? Inet4Address ?: continue
-                if (ip.isLoopbackAddress || ip.isLinkLocalAddress) continue
-                address = ip.hostAddress.orEmpty()
-                break
+            as? ConnectivityManager ?: return@runCatching
+        val active = manager.activeNetwork
+        val activeCaps = active?.let { manager.getNetworkCapabilities(it) }
+        // La red activa manda; si es la celular se busca una placa local, que es
+        // por donde tiene que salir NDI.
+        val network = if (isLocalTransport(activeCaps)) {
+            active
+        } else {
+            manager.allNetworks.firstOrNull { candidate ->
+                isLocalTransport(manager.getNetworkCapabilities(candidate))
             }
-            if (address.isNotBlank()) break
+        } ?: return@runCatching
+        val caps = manager.getNetworkCapabilities(network)
+        transport = when {
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_USB) == true -> "USB"
+            else -> "Red local"
+        }
+        // Dirección de esa red concreta: recorrer las interfaces elegía la placa
+        // equivocada cuando hay cable y Wi-Fi a la vez.
+        address = manager.getLinkProperties(network)?.linkAddresses
+            ?.mapNotNull { it.address as? Inet4Address }
+            ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            ?.hostAddress.orEmpty()
+    }
+    if (address.isBlank()) {
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+            for (nic in interfaces) {
+                for (entry in nic.inetAddresses) {
+                    val ip = entry as? Inet4Address ?: continue
+                    if (ip.isLoopbackAddress || ip.isLinkLocalAddress) continue
+                    address = ip.hostAddress.orEmpty()
+                    break
+                }
+                if (address.isNotBlank()) break
+            }
         }
     }
-    return LocalNetwork(wifi, address, MulticastLock.held)
+    return LocalNetwork(
+        transport.isNotEmpty() || address.isNotBlank(),
+        transport,
+        address,
+        MulticastLock.held
+    )
 }
 
 
@@ -958,7 +1006,7 @@ private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
 private fun CameraUi.openPreview(lifecycleOwner: LifecycleOwner) {
     if (previewing) return
     // Antes de crear los sockets de NDI, todo el proceso va por la Wi-Fi.
-    ensureWifiBinding(appContext)
+    ensureLocalBinding(appContext)
     // Si el lock se perdió (Wi-Fi reiniciado o un GC), se vuelve a pedir antes
     // de abrir la cámara: sin él la fuente NDI no se anuncia en la red.
     MulticastLock.ensure(appContext)
@@ -1137,7 +1185,7 @@ private fun CameraScreen(
             MulticastLock.ensure(context)
             val net = withContext(Dispatchers.IO) { localNetwork(context) }
             netWarning = when {
-                !net.wifi -> "NDI al aire sin Wi-Fi: la fuente no llega a la red"
+                !net.local -> "NDI al aire sin red local: la fuente no llega a la LAN"
                 !net.multicast -> "NDI al aire sin multicast: nadie puede descubrir la fuente"
                 net.address.isBlank() -> "NDI al aire sin dirección de red: no puede anunciarse"
                 else -> null
@@ -3383,7 +3431,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
     var proxy by remember { mutableStateOf(false) }
     // Caudal medido con el flujo completo, para decir en pantalla cuánto baja el proxy.
     var nativeMbps by remember { mutableStateOf(0f) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", false)) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
     var guides by remember { mutableIntStateOf(0) }
     val activity = LocalContext.current as? Activity
     val context = LocalContext.current
@@ -3398,6 +3446,9 @@ private fun MonitorTab(onMenu: () -> Unit) {
         mutableStateOf(prefs.getStringSet("ips", emptySet())?.sorted().orEmpty())
     }
     var newIp by remember { mutableStateOf("") }
+    // IPs extra del buscador: otra subred, otra placa de red o un Discovery Server.
+    var extraIps by remember { mutableStateOf(prefs.getString("extra_ips", "").orEmpty()) }
+    var extraIpsDraft by remember { mutableStateOf(extraIps) }
     val openSource: (NdiSource) -> Unit = { chosen ->
         playing = chosen
         // 720p/540p piden además el flujo proxy: sin eso sólo bajarían los píxeles
@@ -3455,11 +3506,13 @@ private fun MonitorTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
+        // Las IPs extra guardadas entran antes de crear el finder.
+        NdiDiscovery.configure(extraIps)
         NdiDiscovery.start()
         while (true) {
             // Con datos móviles activos los sockets del proceso tienen que
-            // quedar en la Wi-Fi o el anuncio de las fuentes no llega.
-            withContext(Dispatchers.IO) { ensureWifiBinding(context) }
+            // quedar en una placa local o el anuncio de las fuentes no llega.
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
             // La búsqueda corre en su propio hilo: acá sólo se lee lo último
             // encontrado, sin esperas que vacíen la lista.
             sources = NdiDiscovery.sources()
@@ -3686,13 +3739,14 @@ private fun MonitorTab(onMenu: () -> Unit) {
 
                         if (sources.isEmpty()) {
                             Text(
-                                if (!net.wifi) {
-                                    "Estás en datos móviles: conectate a la misma Wi-Fi que " +
-                                        "la PC para ver sus fuentes NDI."
+                                if (!net.local) {
+                                    "Estás en datos móviles: conectate a la misma red que la " +
+                                        "PC (Wi-Fi o cable) para ver sus fuentes NDI."
                                 } else {
                                     "Buscando fuentes NDI en " +
                                         net.address.ifBlank { "la red local" } +
-                                        "… revisá que la PC esté en esa misma red."
+                                        "… revisá que la PC esté en esa misma red y que el " +
+                                        "multicast no esté bloqueado."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = NdiGlass.Muted
@@ -3789,6 +3843,49 @@ private fun MonitorTab(onMenu: () -> Unit) {
                             newIp = ""
                         }
                     }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0x33FFFFFF))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            if (extraIpsDraft.isEmpty()) {
+                                Text(
+                                    "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
+                                    fontSize = 11.sp,
+                                    color = NdiGlass.Muted
+                                )
+                            }
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = extraIpsDraft,
+                                onValueChange = { extraIpsDraft = it },
+                                singleLine = true,
+                                textStyle = androidx.compose.ui.text.TextStyle(
+                                    color = NdiGlass.Text,
+                                    fontSize = 13.sp
+                                ),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                    NdiGlass.BlueBright
+                                )
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        GlassChip("Buscar ahí", false, extraIpsDraft != extraIps) {
+                            extraIps = extraIpsDraft
+                            prefs.edit().putString("extra_ips", extraIps).apply()
+                            NdiDiscovery.configure(extraIps)
+                        }
+                    }
+                    Text(
+                        "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
+                            "equipos de otra subred, de otra placa de red o un servidor " +
+                            "Discovery. Separá las direcciones con comas.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted
+                    )
 
                     manualIps.forEach { address ->
                         Row(
@@ -4688,7 +4785,7 @@ private fun RouterTab(onMenu: () -> Unit) {
         mutableStateListOf(*List(saved.size) { RouteInfo() }.toTypedArray())
     }
     var sources by remember { mutableStateOf(emptyList<NdiSource>()) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", false)) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
     var active by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
 
@@ -4744,7 +4841,7 @@ private fun RouterTab(onMenu: () -> Unit) {
             if (source != null && !infos[index].running) startRoute(index, source, names[index])
         }
         while (true) {
-            withContext(Dispatchers.IO) { ensureWifiBinding(context) }
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
             sources = NdiDiscovery.sources()
             MulticastLock.ensure(context)
             net = withContext(Dispatchers.IO) { localNetwork(context) }
@@ -4880,8 +4977,8 @@ private fun RouterTab(onMenu: () -> Unit) {
                 }
                 if (sources.isEmpty()) {
                     Text(
-                        if (!net.wifi) {
-                            "Estás en datos móviles: conectate a la misma Wi-Fi que la PC " +
+                        if (!net.local) {
+                            "Estás en datos móviles: conectate a la misma red que la PC (Wi-Fi o cable) " +
                                 "para ver sus fuentes NDI."
                         } else {
                             "Buscando fuentes NDI en " +

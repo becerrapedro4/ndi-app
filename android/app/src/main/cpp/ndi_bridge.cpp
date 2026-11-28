@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "Processing.NDI.Lib.h"
@@ -40,6 +41,9 @@ struct Receiver {
 
 struct Finder {
     NDIlib_find_instance_t instance;
+    // La lista de IPs extra se guarda mientras viva el finder: el SDK la lee al
+    // crear la instancia y así el puntero nunca queda colgando.
+    std::string extra_ips;
 };
 
 void ensureInit() {
@@ -179,18 +183,30 @@ Java_com_ndiapp_camera_ndi_NdiNative_sendDestroy(JNIEnv *, jobject, jlong handle
 // ----------------------------------------------------------- descubrir ----
 
 JNIEXPORT jlong JNICALL
-Java_com_ndiapp_camera_ndi_NdiNative_findCreate(JNIEnv *, jobject) {
+Java_com_ndiapp_camera_ndi_NdiNative_findCreate(JNIEnv *env, jobject, jstring extra_ips) {
     ensureInit();
     if (!g_init_ok) return 0;
+
+    // IPs separadas por coma que se consultan por unicast además de mDNS. Sirven
+    // para equipos de otra subred o de otra placa de red que no se anuncian por
+    // multicast, y para apuntar a un servidor NDI Discovery.
+    std::string ips;
+    if (extra_ips) {
+        const char *utf = env->GetStringUTFChars(extra_ips, nullptr);
+        if (utf) {
+            ips = utf;
+            env->ReleaseStringUTFChars(extra_ips, utf);
+        }
+    }
 
     NDIlib_find_create_t desc{};
     desc.show_local_sources = true;
     desc.p_groups = nullptr;
-    desc.p_extra_ips = nullptr;
+    desc.p_extra_ips = ips.empty() ? nullptr : ips.c_str();
 
     NDIlib_find_instance_t instance = NDIlib_find_create_v2(&desc);
     if (!instance) return 0;
-    return reinterpret_cast<jlong>(new Finder{instance});
+    return reinterpret_cast<jlong>(new Finder{instance, ips});
 }
 
 JNIEXPORT jobjectArray JNICALL
