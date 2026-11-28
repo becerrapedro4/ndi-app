@@ -4797,6 +4797,13 @@ private fun RouterTab(onMenu: () -> Unit) {
         mutableStateOf(discoveryPrefs.getString("extra_ips", "").orEmpty())
     }
     var extraIpsDraft by remember { mutableStateOf(extraIps) }
+    // Ventana de vista previa del router: muestra la fuente asignada a la
+    // salida elegida, como el preview de NDI Router.
+    val previewer = remember { NdiReceiverController() }
+    var previewFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var previewSeq by remember { mutableIntStateOf(0) }
+    var previewStats by remember { mutableStateOf(StreamStats()) }
+    val previewSource = chosen.getOrNull(active)
 
     val startRoute: (Int, NdiSource, String) -> Unit = { index, source, rawName ->
         val name = rawName.trim().ifBlank { defaultRouteName(index) }
@@ -4841,6 +4848,27 @@ private fun RouterTab(onMenu: () -> Unit) {
     DisposableEffect(Unit) {
         onDispose { routes.forEach { it.stop() } }
     }
+    // La ventana sigue a la salida elegida: si cambia su fuente, se reabre.
+    LaunchedEffect(active, previewSource?.fullName) {
+        previewer.stop()
+        previewFrame = null
+        previewStats = StreamStats()
+        val source = previewSource ?: return@LaunchedEffect
+        previewer.start(
+            scope = scope,
+            source = source,
+            audioEnabled = { false },
+            maxHeight = { 540 },
+            onFrame = { bitmap ->
+                previewFrame = bitmap
+                previewSeq++
+            },
+            onStats = { previewStats = it }
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { previewer.stop() }
+    }
 
     LaunchedEffect(Unit) {
         // Las IPs extra guardadas entran antes de crear el finder.
@@ -4879,6 +4907,96 @@ private fun RouterTab(onMenu: () -> Unit) {
             },
             onMenu = onMenu
         )
+        // Ventana de vista previa fija: no se mueve al recorrer el router.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .padding(top = 8.dp, bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Vista previa",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text,
+                    modifier = Modifier.weight(1f)
+                )
+                routes.indices.forEach { index ->
+                    Spacer(Modifier.width(6.dp))
+                    GlassChip(
+                        "Salida ${index + 1}",
+                        active == index,
+                        accent = if (infos[index].running) ToolGreen else null
+                    ) { active = index }
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 232.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+                    val bitmap = previewFrame
+                    val tick = previewSeq
+                    if (bitmap != null) {
+                        AndroidView(
+                            factory = { ctx -> NdiVideoView(ctx) },
+                            update = { view -> if (tick >= 0) view.setFrame(bitmap) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(
+                            Modifier.align(Alignment.Center).padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("Sin señal", color = Color(0xFF6B7785))
+                            Text(
+                                if (previewSource == null) {
+                                    "Tocá «Asignar» en una fuente para ponerla en la " +
+                                        "salida ${active + 1}"
+                                } else {
+                                    "Conectando con ${previewSource.name}…"
+                                },
+                                fontSize = 10.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                    }
+                    StatusPill(
+                        running = infos[active].running,
+                        text = names[active].ifBlank { defaultRouteName(active) } +
+                            if (infos[active].running) " · al aire" else " · en espera",
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                    )
+                    Text(
+                        (previewSource?.name ?: "Sin fuente") +
+                            if (previewStats.width > 0) {
+                                " · ${previewStats.width}×${previewStats.height} · " +
+                                    "${String.format("%.1f", previewStats.fps)} fps"
+                            } else {
+                                ""
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x99000000))
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
         Column(
             Modifier
                 .weight(1f)
