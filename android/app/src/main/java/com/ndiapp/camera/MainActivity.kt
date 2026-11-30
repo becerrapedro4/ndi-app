@@ -383,7 +383,16 @@ private fun setSystemBarsVisible(activity: Activity?, visible: Boolean) {
     }
 }
 
-private enum class Screen { HOME, CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, ROUTER, DISCOVERY }
+private enum class Screen {
+    HOME, CAMERA, SETTINGS, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, ROUTER, DISCOVERY
+}
+
+/** Tipo de fuente de audio para la emisión NDI. */
+private enum class AudioSource {
+    MICROPHONE,
+    SYSTEM,
+    MIXED
+}
 
 /** Cámara USB conectada con la app ya abierta: lleva al visor de esa fuente. */
 private val usbAttachSignal = mutableIntStateOf(0)
@@ -502,6 +511,11 @@ private fun AppRoot() {
                     onMenu = { scope.launch { drawerState.open() } }
                 )
                 Screen.CAMERA -> CameraScreen(
+                    camera = camera,
+                    lifecycleOwner = lifecycleOwner,
+                    onMenu = { scope.launch { drawerState.open() } }
+                )
+                Screen.SETTINGS -> NdiSettingsTab(
                     camera = camera,
                     lifecycleOwner = lifecycleOwner,
                     onMenu = { scope.launch { drawerState.open() } }
@@ -629,14 +643,19 @@ private class CameraUi(val appContext: Context) {
         lastCrashText?.let { status = "Último fallo: $it" }
     }
     var facing by mutableIntStateOf(CameraSelector.LENS_FACING_BACK)
-    var height by mutableIntStateOf(1080)
-    var fps by mutableIntStateOf(30)
+    // Calidad, encuadre, audio y nombre salen de las preferencias: lo elegido en
+    // «Ajustes NDI» sigue ahí en la próxima apertura.
+    var height by mutableIntStateOf(prefs.getInt("quality_height", 1080))
+    var fps by mutableIntStateOf(prefs.getInt("quality_fps", 30))
     // Encuadre de la fuente NDI: 16:9 recorta el sensor, 4:3 usa el sensor completo.
-    var fullSensor by mutableStateOf(false)
+    var fullSensor by mutableStateOf(prefs.getBoolean("full_sensor", false))
     // La barra de zoom arranca cerrada: el visor queda despejado y la barra
     // sólo aparece cuando se pide desde el dock.
     var zoomShown by mutableStateOf(false)
-    var withAudio by mutableStateOf(true)
+    var withAudio by mutableStateOf(prefs.getBoolean("with_audio", true))
+    var audioSource by mutableStateOf(
+        AudioSource.values().first { it.name == prefs.getString("audio_source", AudioSource.MICROPHONE.name) }
+    )
     var muted by mutableStateOf(false)
     var grid by mutableStateOf(true)
     var lenses by mutableStateOf(emptyList<CameraLens>())
@@ -656,8 +675,13 @@ private class CameraUi(val appContext: Context) {
     var measuredFps by mutableFloatStateOf(0f)
     var audioLevelLeft by mutableFloatStateOf(0f)
     var audioLevelRight by mutableFloatStateOf(0f)
-    var audioGain by mutableFloatStateOf(1f)
+    var audioGain by mutableFloatStateOf(prefs.getFloat("audio_gain", 1f))
     var version by mutableStateOf("")
+
+    /** Nombre con el que la fuente se anuncia en la red NDI. */
+    var ndiName by mutableStateOf(
+        prefs.getString("ndi_name", defaultNdiName).orEmpty().ifBlank { defaultNdiName }
+    )
 
     // Controles pro: arrancan cerrados para no tapar el visor.
     var proOpen by mutableStateOf(false)
@@ -976,6 +1000,7 @@ private fun CameraUi.cycleQuality(lifecycleOwner: LifecycleOwner) {
     val next = cameraQualityPresets[(current + 1).mod(cameraQualityPresets.size)]
     height = next.first
     fps = next.second
+    saveTransmissionSettings()
     restart(lifecycleOwner)
 }
 
@@ -987,6 +1012,7 @@ private fun CameraUi.cycleAudioGain() {
     val next = audioGainSteps[(index + 1).mod(audioGainSteps.size)]
     audioGain = next
     session.setAudioGain(next)
+    saveTransmissionSettings()
 }
 
 private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
@@ -1000,7 +1026,7 @@ private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
     fps = fps,
     withAudio = withAudio,
     fullSensor = fullSensor,
-    ndiName = sessionNdiName()
+    ndiName = ndiName
 )
 
 /** Deja la cámara encendida en el visor aunque no se esté emitiendo. */
@@ -1030,6 +1056,8 @@ private fun CameraUi.openPreview(lifecycleOwner: LifecycleOwner) {
         audioLevelRight = right
     }
     session.start(previewView, lifecycleOwner, cameraRequest())
+    // La ganancia elegida en «Ajustes NDI» se aplica en cada apertura.
+    session.setAudioGain(audioGain)
     previewing = true
     status = "Vista previa"
     previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -1047,7 +1075,7 @@ private fun CameraUi.start(lifecycleOwner: LifecycleOwner) {
         // Si la salida no va por Wi-Fi, vMix no puede ver la fuente por más que
         // la app diga que está emitiendo.
         val net = localNetwork(appContext)
-        status = "Enviando «${sessionNdiName()}» · ${net.label}"
+        status = "Enviando «$ndiName» · ${net.label}"
     }
 }
 
@@ -1085,6 +1113,7 @@ private fun CameraUi.cycleLens(lifecycleOwner: LifecycleOwner) {
 private fun CameraUi.setFrame(fullSensor: Boolean, lifecycleOwner: LifecycleOwner) {
     if (this.fullSensor == fullSensor) return
     this.fullSensor = fullSensor
+    saveTransmissionSettings()
     restart(lifecycleOwner)
 }
 
@@ -1135,7 +1164,67 @@ private fun CameraUi.restart(lifecycleOwner: LifecycleOwner) {
     }, 280)
 }
 
-private fun sessionNdiName(): String = "NDI For Android"
+/** Nombre por defecto de la fuente cámara. */
+private const val defaultNdiName = "NDI For Android"
+
+/** Nombre limpio para NDI: sin espacios sobrantes y con un tope de 60 caracteres. */
+private fun cleanNdiName(raw: String): String =
+    raw.trim().replace('\n', ' ').take(60).ifBlank { defaultNdiName }
+
+/** Guarda en preferencias todo lo que se configura en «Ajustes NDI». */
+private fun CameraUi.saveTransmissionSettings() {
+    prefs.edit()
+        .putString("ndi_name", ndiName)
+        .putInt("quality_height", height)
+        .putInt("quality_fps", fps)
+        .putBoolean("full_sensor", fullSensor)
+        .putBoolean("with_audio", withAudio)
+        .putString("audio_source", audioSource.name)
+        .putFloat("audio_gain", audioGain)
+        .apply()
+}
+
+/** Renombra la fuente; al aire la emisión se reinicia para anunciar el nombre nuevo. */
+private fun CameraUi.setNdiName(raw: String, lifecycleOwner: LifecycleOwner) {
+    val clean = cleanNdiName(raw)
+    if (clean == ndiName) return
+    ndiName = clean
+    saveTransmissionSettings()
+    restart(lifecycleOwner)
+}
+
+/** Fija resolución y fps de la fuente y reinicia el pipeline si hace falta. */
+private fun CameraUi.setQuality(newHeight: Int, newFps: Int, lifecycleOwner: LifecycleOwner) {
+    if (height == newHeight && fps == newFps) return
+    height = newHeight
+    fps = newFps
+    saveTransmissionSettings()
+    restart(lifecycleOwner)
+}
+
+/** Enciende o apaga el micrófono de la fuente NDI. */
+private fun CameraUi.setAudioSource(source: AudioSource, lifecycleOwner: LifecycleOwner) {
+    when (source) {
+        AudioSource.MICROPHONE -> {
+            if (withAudio && !muted) return
+            withAudio = true
+            muted = false
+        }
+        AudioSource.SYSTEM -> {
+            if (!withAudio) return
+            withAudio = true
+            muted = false
+        }
+        AudioSource.MIXED -> {
+            if (withAudio && !muted) return
+            withAudio = true
+            muted = false
+        }
+    }
+    saveTransmissionSettings()
+    if (previewing) restart(lifecycleOwner) else session.setAudioEnabled(withAudio)
+}
+
 
 // ---------------------------------------------------------------- cámara ----
 
@@ -1449,6 +1538,7 @@ private fun CameraScreen(
                 if (camera.proOpen) {
                     ProStrip(
                         camera = camera,
+                        lifecycleOwner = lifecycleOwner,
                         modifier = Modifier.padding(bottom = 5.dp)
                     )
                 }
@@ -1493,6 +1583,7 @@ private fun CameraScreen(
                         camera.withAudio = !camera.withAudio
                         // Con la cámara en vista previa el chip apaga el micrófono.
                         camera.session.setAudioEnabled(camera.withAudio)
+                        camera.saveTransmissionSettings()
                     }
                 },
                 onFlip = {
@@ -2272,7 +2363,11 @@ private val proParams =
  * regla con marcas para ajustarlos con precisión mientras se emite.
  */
 @Composable
-private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
+private fun ProStrip(
+    camera: CameraUi,
+    lifecycleOwner: LifecycleOwner,
+    modifier: Modifier = Modifier
+) {
     Column(
         modifier
             .widthIn(max = 560.dp)
@@ -2287,6 +2382,18 @@ private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
+        // Botón NDI de la sección pro: pastilla de vidrio azul sobre el obturador.
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            NdiProPill(
+                running = camera.running,
+                onToggle = {
+                    if (camera.running) camera.stop() else camera.start(lifecycleOwner)
+                }
+            )
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -2319,6 +2426,53 @@ private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+}
+
+/** Pastilla azul de vidrio: abre o cierra la emisión NDI desde la tira pro. */
+@Composable
+private fun NdiProPill(running: Boolean, onToggle: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        Modifier
+            .clip(shape)
+            .background(
+                if (running) {
+                    Brush.horizontalGradient(
+                        listOf(NdiGlass.Blue, Color(0xFF0A4FB0))
+                    )
+                } else {
+                    Brush.horizontalGradient(
+                        listOf(
+                            NdiGlass.Blue.copy(alpha = 0.26f),
+                            NdiGlass.Blue.copy(alpha = 0.10f)
+                        )
+                    )
+                }
+            )
+            .border(
+                1.dp,
+                if (running) NdiGlass.BlueBright else NdiGlass.Blue.copy(alpha = 0.55f),
+                shape
+            )
+            .clickable { onToggle() }
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (running) Color.White else NdiGlass.BlueBright)
+        )
+        Text(
+            if (running) "NDI · EN VIVO" else "NDI · EMITIR",
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.4.sp,
+            color = Color.White
+        )
     }
 }
 
@@ -2962,6 +3116,12 @@ private fun MenuSheet(
                     subtitle = "Transmitir la cámara como fuente NDI",
                     selected = screen == Screen.CAMERA
                 ) { onSelect(Screen.CAMERA) }
+                MenuEntry(
+                    icon = DockIcon.SETTINGS,
+                    title = "Ajustes NDI",
+                    subtitle = "Nombre, calidad y audio de la emisión",
+                    selected = screen == Screen.SETTINGS
+                ) { onSelect(Screen.SETTINGS) }
                 MenuEntry(
                     icon = DockIcon.GRID,
                     title = "Pantalla",
@@ -4796,6 +4956,192 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
                         "aparecen, revisá que estén en la misma red y que el router no " +
                         "aísle a los clientes.",
                     style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------- ajustes de la emisión --
+
+/** Configuración de la transmisión: nombre de la fuente, calidad, encuadre y audio. */
+@Composable
+private fun NdiSettingsTab(
+    camera: CameraUi,
+    lifecycleOwner: LifecycleOwner,
+    onMenu: () -> Unit
+) {
+    var draft by remember(camera.ndiName) { mutableStateOf(camera.ndiName) }
+    val fpsNow = camera.measuredFps.roundToInt()
+    val receptors = if (camera.connections == 1) "receptor" else "receptores"
+    val statusLine = when {
+        camera.running && fpsNow > 0 ->
+            "Al aire · $fpsNow fps · ${camera.connections} $receptors"
+        camera.running -> "Al aire · ${camera.connections} $receptors"
+        camera.previewing -> "Vista previa encendida, sin emitir"
+        else -> "Fuente detenida"
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Ajustes NDI",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            GlassPanel(title = "Fuente NDI") {
+                Text(
+                    camera.ndiName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    statusLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (camera.running) NdiGlass.BlueBright else NdiGlass.Muted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                "Nombre de la fuente",
+                                fontSize = 11.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = NdiGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                NdiGlass.BlueBright
+                            )
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassChip(
+                        label = "Aplicar",
+                        active = false,
+                        enabled = cleanNdiName(draft) != camera.ndiName
+                    ) {
+                        camera.setNdiName(draft, lifecycleOwner)
+                        draft = camera.ndiName
+                    }
+                }
+                Text(
+                    "Es el nombre con el que vMix, OBS, TriCaster y el resto de receptores " +
+                        "NDI ven esta cámara. Si la fuente está al aire, la emisión se " +
+                        "reinicia unos segundos al aplicarlo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Calidad de vídeo") {
+                Text(
+                    "${camera.height}p · ${camera.fps} fps",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    cameraQualityPresets.forEach { preset ->
+                        GlassChip(
+                            label = "${preset.first}p${preset.second}",
+                            active = camera.height == preset.first && camera.fps == preset.second
+                        ) { camera.setQuality(preset.first, preset.second, lifecycleOwner) }
+                    }
+                }
+                Text(
+                    "Resolución y fps van juntos: la fuente NDI se anuncia como una sola " +
+                        "salida. 2160p30 pide un sensor de 8 MP o más; si el teléfono no la " +
+                        "admite, elige 1080p.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Encuadre") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip(label = "16:9", active = !camera.fullSensor) {
+                        camera.setFrame(false, lifecycleOwner)
+                    }
+                    GlassChip(label = "4:3 sensor completo", active = camera.fullSensor) {
+                        camera.setFrame(true, lifecycleOwner)
+                    }
+                }
+                Text(
+                    "16:9 recorta el sensor al formato de vídeo; 4:3 usa el sensor completo " +
+                        "y muestra más plano arriba y abajo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Audio") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip(
+                        label = "Micrófono",
+                        active = camera.audioSource == AudioSource.MICROPHONE && !camera.muted
+                    ) { camera.setAudioSource(AudioSource.MICROPHONE, lifecycleOwner) }
+                    GlassChip(
+                        label = "Sistema",
+                        active = camera.audioSource == AudioSource.SYSTEM
+                    ) { camera.setAudioSource(AudioSource.SYSTEM, lifecycleOwner) }
+                    GlassChip(
+                        label = "Mic + Sistema",
+                        active = camera.audioSource == AudioSource.MIXED
+                    ) { camera.setAudioSource(AudioSource.MIXED, lifecycleOwner) }
+                }
+                Text(
+                    "Ganancia del micrófono",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    audioGainSteps.forEach { step ->
+                        GlassChip(
+                            label = if (step.roundToInt() == 1) "1×" else "${step.roundToInt()}×",
+                            active = abs(camera.audioGain - step) < 0.01f,
+                            enabled = camera.withAudio
+                        ) {
+                            camera.audioGain = step
+                            camera.session.setAudioGain(step)
+                            camera.saveTransmissionSettings()
+                        }
+                    }
+                }
+                Text(
+                    "La ganancia se aplica antes de NDI: sube el nivel del micrófono sin " +
+                        "tocar el del sistema, así que el receptor recibe la señal ya amplificada.",
+                    style = MaterialTheme.typography.labelSmall,
                     color = NdiGlass.Muted
                 )
             }
