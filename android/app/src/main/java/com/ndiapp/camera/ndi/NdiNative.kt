@@ -28,7 +28,11 @@ object NdiNative {
 
     external fun sendDestroy(handle: Long)
 
-    external fun findCreate(): Long
+    /**
+     * Crea el buscador. [extraIps] son IPs o servidores Discovery separados por
+     * coma que se consultan además de mDNS; vacío deja sólo la red local.
+     */
+    external fun findCreate(extraIps: String): Long
 
     /** Devuelve entradas "nombre\turl" de las fuentes visibles en la red. */
     external fun findSources(handle: Long, timeoutMs: Int): Array<String>?

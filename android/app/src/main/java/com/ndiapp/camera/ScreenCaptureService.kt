@@ -116,7 +116,7 @@ class ScreenCaptureService : Service() {
             stopSelf()
             return
         }
-        val created = NdiSender("NDI App Pantalla")
+        val created = NdiSender("NDI For Android Pantalla")
         if (!created.isValid) {
             stopSelf()
             return
@@ -300,7 +300,7 @@ class ScreenCaptureService : Service() {
             flags
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("NDI App")
+            .setContentTitle("NDI For Android")
             .setContentText("Transmitiendo la pantalla por NDI")
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)

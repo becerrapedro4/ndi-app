@@ -133,12 +133,6 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.media3.common.MediaItem as ExoMediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.ui.PlayerView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -154,17 +148,11 @@ import com.ndiapp.camera.media.MediaItem
 import com.ndiapp.camera.media.MediaKind
 import com.ndiapp.camera.media.MediaPlaylistPlayer
 import com.ndiapp.camera.ndi.NdiDiscovery
-import com.ndiapp.camera.mixer.AudioMixer
-import com.ndiapp.camera.mixer.GlCompositor
-import com.ndiapp.camera.mixer.MixerApi
-import com.ndiapp.camera.mixer.MixerEngine
 import com.ndiapp.camera.ndi.NdiNative
 import com.ndiapp.camera.ndi.NdiReceiverController
 import com.ndiapp.camera.ndi.StreamStats
-import com.ndiapp.camera.net.SrtDataSource
-import com.ndiapp.camera.net.SrtNative
-import com.ndiapp.camera.net.SrtTransmitter
 import com.ndiapp.camera.ndi.NdiSource
+import com.ndiapp.camera.router.NdiRoute
 import com.ndiapp.camera.usb.UvcCamera
 import com.ndiapp.camera.usb.UvcCameras
 import com.ndiapp.camera.usb.UvcNdiSource
@@ -200,7 +188,12 @@ class MainActivity : ComponentActivity() {
         collectViewIntent(intent)
         enableMulticast()
         // Los datos móviles no pueden llevarse el multicast de NDI.
-        bindToWifi(this)
+        bindToLocalNetwork(this)
+        // Las IPs extra guardadas entran antes de que una pestaña cree el finder.
+        NdiDiscovery.configure(
+            getSharedPreferences("ndi_monitor", MODE_PRIVATE)
+                .getString("extra_ips", "").orEmpty()
+        )
         setContent {
             NdiAppTheme {
                 NdiBackdrop { AppRoot() }
@@ -229,8 +222,8 @@ class MainActivity : ComponentActivity() {
  * el monitor de la propia app la siga viendo por bucle local.
  *
  * Se guarda en un objeto: si el lock vive en una variable local, el recolector lo
- * libera al primer GC —por ejemplo cuando el codificador de SRT empieza a pedir
- * memoria— y el envío NDI desaparece de la red sin ningún aviso.
+ * libera al primer GC —por ejemplo al empezar una grabación— y el envío NDI
+ * desaparece de la red sin ningún aviso.
  */
 private object MulticastLock {
 
@@ -255,99 +248,127 @@ private object MulticastLock {
 }
 
 /**
- * Fija los sockets del proceso a la Wi-Fi. Con datos móviles activos, Android
- * manda el multicast por la interfaz por defecto (la celular): el anuncio NDI
- * no llega a la LAN y el monitor solo encuentra las fuentes del propio telefono,
- * aunque la IP manual funcione por unicast.
+ * Fija los sockets del proceso a una red local. Con datos móviles activos,
+ * Android manda el multicast por la interfaz por defecto (la celular): el
+ * anuncio NDI no llega a la LAN y el monitor solo encuentra las fuentes del
+ * propio telefono, aunque la IP manual funcione por unicast.
+ *
+ * Se acepta cualquier placa local —Wi-Fi, Ethernet por adaptador USB-C o
+ * tethering USB— y solo se fija cuando la red por defecto no es local. Antes se
+ * exigía Wi-Fi: con el telefono en una LAN por cable el proceso quedaba atado a
+ * una Wi-Fi ausente y las fuentes de esa red no aparecían.
  */
 private var boundNetwork: Network? = null
 
-private fun bindToWifi(context: Context): Boolean = runCatching {
+/** Placas que sirven para NDI: la LAN del telefono, sea por aire o por cable. */
+private fun isLocalTransport(caps: NetworkCapabilities?): Boolean = caps != null && (
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)
+    )
+
+private fun bindToLocalNetwork(context: Context): Boolean = runCatching {
     val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
-        as? ConnectivityManager
-    // Se prefiere la red activa: con varias redes Wi-Fi visibles (Wi-Fi Direct,
-    // Aware, una repetidora) recorrer allNetworks podía elegir otra y devolver
-    // "cambió la red" en cada vuelta, reiniciando la búsqueda sin parar.
-    val activeNetwork = manager?.activeNetwork
-    val activeIsWifi = activeNetwork != null && manager.getNetworkCapabilities(activeNetwork)
-        ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    val wifi = if (activeIsWifi) activeNetwork else manager?.allNetworks?.firstOrNull { network ->
-        manager.getNetworkCapabilities(network)
-            ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        as? ConnectivityManager ?: return@runCatching false
+    val active = manager.activeNetwork
+    // Si la red por defecto ya es local no hay que tocar nada: fijarla a otra
+    // tomaba mal las rutas y, con varias redes, reiniciaba la búsqueda sin parar.
+    if (isLocalTransport(active?.let { manager.getNetworkCapabilities(it) })) {
+        if (boundNetwork != null) {
+            manager.bindProcessToNetwork(null)
+            boundNetwork = null
+        }
+        return@runCatching false
+    }
+    val local = manager.allNetworks.firstOrNull { network ->
+        isLocalTransport(manager.getNetworkCapabilities(network))
     } ?: return@runCatching false
     // Rebindeár cada dos segundos movía las tomas de libndi bajo sus pies y la
     // hacía caer al volver a buscar fuentes: sólo se cambia si cambió la red.
-    if (boundNetwork == wifi) return@runCatching false
-    manager.bindProcessToNetwork(wifi)
-    boundNetwork = wifi
+    if (boundNetwork == local) return@runCatching false
+    manager.bindProcessToNetwork(local)
+    boundNetwork = local
     true
 }.getOrDefault(false)
 
-/** Fija los sockets a la Wi-Fi y rehace el finder si cambió la red. */
-private fun ensureWifiBinding(context: Context) {
-    if (bindToWifi(context)) NdiDiscovery.restart()
+/** Fija los sockets a una red local y rehace el finder si cambió la red. */
+private fun ensureLocalBinding(context: Context) {
+    if (bindToLocalNetwork(context)) NdiDiscovery.restart()
 }
 
 /**
- * Red por la que sale la emisión: sin Wi-Fi no hay NDI ni SRT en la LAN. El
- * estado de multicast dice si Android esta entregando el anuncio mDNS de las
- * demas fuentes.
+ * Red por la que sale la emisión: sin una placa local (Wi-Fi o cable) no hay NDI
+ * en la LAN. El estado de multicast dice si Android esta entregando el anuncio
+ * mDNS de las demas fuentes.
  */
 private data class LocalNetwork(
-    val wifi: Boolean,
+    val local: Boolean,
+    val transport: String,
     val address: String,
     val multicast: Boolean
 ) {
     val label: String
-        get() = when {
-            !wifi -> "datos móviles (sin Wi-Fi: no hay red local)"
-            address.isBlank() -> "Wi-Fi sin dirección"
-            else -> "Wi-Fi $address"
+        get() {
+            if (!local) return "datos móviles (sin red local)"
+            val name = transport.ifBlank { "Red local" }
+            return if (address.isBlank()) "$name sin dirección" else "$name $address"
         }
 }
 
 private fun localNetwork(context: Context): LocalNetwork {
-    var wifi = false
+    var transport = ""
     var address = ""
     runCatching {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
-            as? ConnectivityManager
-        val active = manager?.activeNetwork
-        val caps = active?.let { manager.getNetworkCapabilities(it) }
-        wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }
-    runCatching {
-        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .sortedBy { if (it.name.startsWith("wlan")) 0 else 1 }
-        for (nic in interfaces) {
-            for (entry in nic.inetAddresses) {
-                val ip = entry as? Inet4Address ?: continue
-                if (ip.isLoopbackAddress || ip.isLinkLocalAddress) continue
-                address = ip.hostAddress.orEmpty()
-                break
+            as? ConnectivityManager ?: return@runCatching
+        val active = manager.activeNetwork
+        val activeCaps = active?.let { manager.getNetworkCapabilities(it) }
+        // La red activa manda; si es la celular se busca una placa local, que es
+        // por donde tiene que salir NDI.
+        val network = if (isLocalTransport(activeCaps)) {
+            active
+        } else {
+            manager.allNetworks.firstOrNull { candidate ->
+                isLocalTransport(manager.getNetworkCapabilities(candidate))
             }
-            if (address.isNotBlank()) break
+        } ?: return@runCatching
+        val caps = manager.getNetworkCapabilities(network)
+        transport = when {
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_USB) == true -> "USB"
+            else -> "Red local"
+        }
+        // Dirección de esa red concreta: recorrer las interfaces elegía la placa
+        // equivocada cuando hay cable y Wi-Fi a la vez.
+        address = manager.getLinkProperties(network)?.linkAddresses
+            ?.mapNotNull { it.address as? Inet4Address }
+            ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            ?.hostAddress.orEmpty()
+    }
+    if (address.isBlank()) {
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+            for (nic in interfaces) {
+                for (entry in nic.inetAddresses) {
+                    val ip = entry as? Inet4Address ?: continue
+                    if (ip.isLoopbackAddress || ip.isLinkLocalAddress) continue
+                    address = ip.hostAddress.orEmpty()
+                    break
+                }
+                if (address.isNotBlank()) break
+            }
         }
     }
-    return LocalNetwork(wifi, address, MulticastLock.held)
+    return LocalNetwork(
+        transport.isNotEmpty() || address.isNotBlank(),
+        transport,
+        address,
+        MulticastLock.held
+    )
 }
 
-
-/** Error de SRT con la pista de qué espera del otro lado. */
-private fun srtErrorMessage(message: String, url: String, context: Context): String {
-    if (!message.startsWith("SRT:")) return message
-    val listener = url.contains("mode=listener", ignoreCase = true)
-    val port = url.substringAfterLast(':', "").substringBefore('?').trim()
-    val net = localNetwork(context)
-    return if (listener) {
-        "$message · en vMix poné el input SRT en modo Caller hacia " +
-            "${net.address.ifBlank { "la IP del teléfono" }}:${port.ifBlank { "puerto" }}"
-    } else {
-        "$message · revisá que en vMix el input SRT esté en modo Listener " +
-            "en el puerto ${port.ifBlank { "de la URL" }}"
-    }
-}
 
 /** Muestra u oculta las barras del sistema para el visor a pantalla completa. */
 private fun setSystemBarsVisible(activity: Activity?, visible: Boolean) {
@@ -362,7 +383,16 @@ private fun setSystemBarsVisible(activity: Activity?, visible: Boolean) {
     }
 }
 
-private enum class Screen { CAMERA, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, MIXER, SRT }
+private enum class Screen {
+    HOME, CAMERA, SETTINGS, SCREEN, MULTIMEDIA, UVC, AUDIO, MONITOR, ROUTER, DISCOVERY
+}
+
+/** Tipo de fuente de audio para la emisión NDI. */
+private enum class AudioSource {
+    MICROPHONE,
+    SYSTEM,
+    MIXED
+}
 
 /** Cámara USB conectada con la app ya abierta: lleva al visor de esa fuente. */
 private val usbAttachSignal = mutableIntStateOf(0)
@@ -398,11 +428,25 @@ private fun AppRoot() {
             when {
                 openedFromUsb -> Screen.UVC
                 openedFromMedia -> Screen.MULTIMEDIA
-                else -> Screen.CAMERA
+                else -> Screen.HOME
             }
         )
     }
     val camera = remember { CameraUi(context.applicationContext) }
+
+    /** Cambia de pantalla cuidando que la cámara siga emitiendo donde corresponde. */
+    val open: (Screen) -> Unit = { target ->
+        screen = target
+        if (target == Screen.CAMERA) {
+            camera.session.previewVisible = true
+            camera.previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        } else {
+            // La cámara sigue abierta mientras NDI esté al aire: así la fuente no
+            // se corta al abrir el monitor ni otra pestaña.
+            camera.session.previewVisible = false
+            if (!camera.running) camera.stopPreview()
+        }
+    }
 
     // Permiso USB: apenas se conecta la cámara la app pide el acceso, aunque no
     // se esté en la pestaña Cámara USB. Si no se pide, el sistema no muestra el
@@ -443,7 +487,6 @@ private fun AppRoot() {
     DisposableEffect(Unit) {
         onDispose {
             setSystemBarsVisible(activity, true)
-            camera.srtTx.stop()
             camera.session.stop()
         }
     }
@@ -455,16 +498,7 @@ private fun AppRoot() {
                 screen = screen,
                 version = camera.version,
                 onSelect = { target ->
-                    screen = target
-                    if (target == Screen.CAMERA) {
-                        camera.session.previewVisible = true
-                        camera.previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-                    } else {
-                        // La cámara sigue abierta mientras haya una salida en vivo:
-                        // así NDI y SRT no se cortan al abrir el monitor ni otra pestaña.
-                        camera.session.previewVisible = false
-                        if (!camera.running && !camera.srtTxRunning) camera.stopPreview()
-                    }
+                    open(target)
                     scope.launch { drawerState.close() }
                 }
             )
@@ -472,7 +506,16 @@ private fun AppRoot() {
     ) {
         Box(Modifier.fillMaxSize()) {
             when (screen) {
+                Screen.HOME -> ToolsHome(
+                    onOpen = open,
+                    onMenu = { scope.launch { drawerState.open() } }
+                )
                 Screen.CAMERA -> CameraScreen(
+                    camera = camera,
+                    lifecycleOwner = lifecycleOwner,
+                    onMenu = { scope.launch { drawerState.open() } }
+                )
+                Screen.SETTINGS -> NdiSettingsTab(
                     camera = camera,
                     lifecycleOwner = lifecycleOwner,
                     onMenu = { scope.launch { drawerState.open() } }
@@ -482,30 +525,17 @@ private fun AppRoot() {
                 Screen.UVC -> UvcTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.AUDIO -> AudioTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.MONITOR -> MonitorTab(onMenu = { scope.launch { drawerState.open() } })
-                Screen.MIXER -> MixerTab(
-                    camera = camera,
-                    lifecycleOwner = lifecycleOwner,
-                    onMenu = { scope.launch { drawerState.open() } }
-                )
-                Screen.SRT -> SrtTab(
-                    onMenu = { scope.launch { drawerState.open() } },
-                    srtUrl = camera.srtTxUrl,
-                    onSrtUrl = { url -> camera.setSrtTxUrl(url) },
-                    srtHeight = camera.srtHeight,
-                    srtBitrate = camera.srtBitrate,
-                    onSrtVideo = { height, bitrate -> camera.setSrtVideo(height, bitrate) }
-                )
+                Screen.ROUTER -> RouterTab(onMenu = { scope.launch { drawerState.open() } })
+                Screen.DISCOVERY -> DiscoveryTab(onMenu = { scope.launch { drawerState.open() } })
             }
 
             // Con la cámara al aire el resto de la app sigue usable: este aviso
             // recuerda qué se está emitiendo y vuelve al visor con un toque.
             if (screen != Screen.CAMERA && !pipActive.value && !monitorClean.value &&
-                (camera.running || camera.srtTxRunning)
+                camera.running
             ) {
                 LivePill(
                     ndi = camera.running,
-                    srt = camera.srtTxRunning,
-                    detail = camera.srtTxDetail,
                     onOpen = {
                         camera.session.previewVisible = true
                         screen = Screen.CAMERA
@@ -530,13 +560,11 @@ private val monitorClean = mutableStateOf(false)
 
 /**
  * Aviso flotante de emisión: se muestra sobre las demás pestañas mientras la
- * cámara sigue transmitiendo, con el protocolo activo y el caudal de SRT.
+ * cámara sigue transmitiendo como fuente NDI.
  */
 @Composable
 private fun LivePill(
     ndi: Boolean,
-    srt: Boolean,
-    detail: String,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -555,8 +583,6 @@ private fun LivePill(
             buildString {
                 append("EN VIVO")
                 if (ndi) append(" · NDI")
-                if (srt) append(" · SRT")
-                if (detail.isNotBlank()) append(" · ").append(detail)
             },
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
@@ -565,16 +591,6 @@ private fun LivePill(
         )
     }
 }
-
-/**
- * Silencio compartido: el chip de audio de la cámara también enmudece lo que se
- * está reproduciendo en el monitor (NDI, RTSP o SRT).
- */
-private val monitorMuted = mutableStateOf(false)
-
-/** Naranja para SRT y verde para RTSP, como se pidió en la interfaz. */
-private val SrtOrange = Color(0xFFFF8A3D)
-private val RtspGreen = Color(0xFF35D07F)
 
 /** Pone la app en ventana flotante con la forma del vídeo del monitor. */
 private fun enterPip(activity: Activity?, aspect: Float = 16f / 9f) {
@@ -613,23 +629,8 @@ private class CameraUi(val appContext: Context) {
     /** Preferencias de las salidas en vivo (se configuran desde el menú). */
     val prefs = appContext.getSharedPreferences("ndi_app", Context.MODE_PRIVATE)
 
-    /** Transmisión SRT: codifica los cuadros de la cámara y los empuja por SRT. */
-    val srtTx = SrtTransmitter()
-    var srtTxRunning by mutableStateOf(false)
-    var srtTxUrl by mutableStateOf(prefs.getString("srt_tx", "").orEmpty())
-    var srtTxStatus by mutableStateOf("")
-    // Caudal real y errores de la salida SRT, para no emitir a ciegas.
-    var srtTxDetail by mutableStateOf("")
-    // Estado del socket y contadores de envío: dice en qué etapa se corta.
-    var srtTxDiag by mutableStateOf("")
-    var srtTxNotice by mutableStateOf<String?>(null)
-    // Calidad del H.264 de SRT: 0 = tamaño nativo y tasa automática.
-    var srtHeight by mutableIntStateOf(prefs.getInt("srt_height", 0))
-    var srtBitrate by mutableIntStateOf(prefs.getInt("srt_bitrate", 0))
-
     init {
         session.setSurfaceView(surfaceView)
-        srtTx.setVideoLimit(srtHeight, srtBitrate)
     }
 
     var running by mutableStateOf(false)
@@ -642,14 +643,19 @@ private class CameraUi(val appContext: Context) {
         lastCrashText?.let { status = "Último fallo: $it" }
     }
     var facing by mutableIntStateOf(CameraSelector.LENS_FACING_BACK)
-    var height by mutableIntStateOf(1080)
-    var fps by mutableIntStateOf(30)
+    // Calidad, encuadre, audio y nombre salen de las preferencias: lo elegido en
+    // «Ajustes NDI» sigue ahí en la próxima apertura.
+    var height by mutableIntStateOf(prefs.getInt("quality_height", 1080))
+    var fps by mutableIntStateOf(prefs.getInt("quality_fps", 30))
     // Encuadre de la fuente NDI: 16:9 recorta el sensor, 4:3 usa el sensor completo.
-    var fullSensor by mutableStateOf(false)
+    var fullSensor by mutableStateOf(prefs.getBoolean("full_sensor", false))
     // La barra de zoom arranca cerrada: el visor queda despejado y la barra
     // sólo aparece cuando se pide desde el dock.
     var zoomShown by mutableStateOf(false)
-    var withAudio by mutableStateOf(true)
+    var withAudio by mutableStateOf(prefs.getBoolean("with_audio", true))
+    var audioSource by mutableStateOf(
+        AudioSource.values().first { it.name == prefs.getString("audio_source", AudioSource.MICROPHONE.name) }
+    )
     var muted by mutableStateOf(false)
     var grid by mutableStateOf(true)
     var lenses by mutableStateOf(emptyList<CameraLens>())
@@ -669,8 +675,13 @@ private class CameraUi(val appContext: Context) {
     var measuredFps by mutableFloatStateOf(0f)
     var audioLevelLeft by mutableFloatStateOf(0f)
     var audioLevelRight by mutableFloatStateOf(0f)
-    var audioGain by mutableFloatStateOf(1f)
+    var audioGain by mutableFloatStateOf(prefs.getFloat("audio_gain", 1f))
     var version by mutableStateOf("")
+
+    /** Nombre con el que la fuente se anuncia en la red NDI. */
+    var ndiName by mutableStateOf(
+        prefs.getString("ndi_name", defaultNdiName).orEmpty().ifBlank { defaultNdiName }
+    )
 
     // Controles pro: arrancan cerrados para no tapar el visor.
     var proOpen by mutableStateOf(false)
@@ -989,6 +1000,7 @@ private fun CameraUi.cycleQuality(lifecycleOwner: LifecycleOwner) {
     val next = cameraQualityPresets[(current + 1).mod(cameraQualityPresets.size)]
     height = next.first
     fps = next.second
+    saveTransmissionSettings()
     restart(lifecycleOwner)
 }
 
@@ -1000,6 +1012,7 @@ private fun CameraUi.cycleAudioGain() {
     val next = audioGainSteps[(index + 1).mod(audioGainSteps.size)]
     audioGain = next
     session.setAudioGain(next)
+    saveTransmissionSettings()
 }
 
 private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
@@ -1013,14 +1026,14 @@ private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
     fps = fps,
     withAudio = withAudio,
     fullSensor = fullSensor,
-    ndiName = sessionNdiName()
+    ndiName = ndiName
 )
 
 /** Deja la cámara encendida en el visor aunque no se esté emitiendo. */
 private fun CameraUi.openPreview(lifecycleOwner: LifecycleOwner) {
     if (previewing) return
     // Antes de crear los sockets de NDI, todo el proceso va por la Wi-Fi.
-    ensureWifiBinding(appContext)
+    ensureLocalBinding(appContext)
     // Si el lock se perdió (Wi-Fi reiniciado o un GC), se vuelve a pedir antes
     // de abrir la cámara: sin él la fuente NDI no se anuncia en la red.
     MulticastLock.ensure(appContext)
@@ -1038,16 +1051,13 @@ private fun CameraUi.openPreview(lifecycleOwner: LifecycleOwner) {
         Handler(Looper.getMainLooper()).post { refreshLens() }
     }
     session.onPreviewFrame = { bitmap -> cameraView.setFrame(bitmap) }
-    session.onYuvFrame = { frame -> if (srtTxRunning) srtTx.send(frame) }
-    // El micrófono alimenta NDI y la salida SRT a la vez.
-    session.onAudioFrame = { pcm, samples, channels, rate ->
-        if (srtTxRunning) srtTx.sendAudio(pcm, samples, channels, rate)
-    }
     session.onAudioLevel = { left, right ->
         audioLevelLeft = left
         audioLevelRight = right
     }
     session.start(previewView, lifecycleOwner, cameraRequest())
+    // La ganancia elegida en «Ajustes NDI» se aplica en cada apertura.
+    session.setAudioGain(audioGain)
     previewing = true
     status = "Vista previa"
     previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -1065,7 +1075,7 @@ private fun CameraUi.start(lifecycleOwner: LifecycleOwner) {
         // Si la salida no va por Wi-Fi, vMix no puede ver la fuente por más que
         // la app diga que está emitiendo.
         val net = localNetwork(appContext)
-        status = "Enviando «${sessionNdiName()}» · ${net.label}"
+        status = "Enviando «$ndiName» · ${net.label}"
     }
 }
 
@@ -1075,91 +1085,6 @@ private fun CameraUi.stop() {
     running = false
     connections = 0
     if (previewing) status = "Vista previa"
-}
-
-/** Inicia o detiene la grabación local de la vista previa. */
-/** Guarda la URL de transmisión SRT: sin URL el botón no aparece. */
-private fun CameraUi.setSrtTxUrl(url: String) {
-    srtTxUrl = url.trim()
-    prefs.edit().putString("srt_tx", srtTxUrl).apply()
-}
-
-/** Resolución y tasa de bits del H.264 de SRT; se aplican al momento. */
-private fun CameraUi.setSrtVideo(height: Int, bitrate: Int) {
-    srtHeight = height
-    srtBitrate = bitrate
-    prefs.edit().putInt("srt_height", height).putInt("srt_bitrate", bitrate).apply()
-    srtTx.setVideoLimit(height, bitrate)
-}
-
-/** Arranca o corta la transmisión SRT hacia la URL configurada. */
-private fun CameraUi.toggleSrtTx(lifecycleOwner: LifecycleOwner) {
-    if (srtTxRunning) {
-        srtTx.stop()
-        srtTxRunning = false
-        srtTxStatus = ""
-        srtTxDetail = ""
-        srtTxDiag = ""
-        session.keepAudioForSrt = false
-        session.releaseAudioCaptureIfIdle()
-        return
-    }
-    if (srtTxUrl.isBlank()) return
-    if (!SrtNative.available) {
-        srtTxNotice = "SRT no está en este APK"
-        return
-    }
-    openPreview(lifecycleOwner)
-    // El micrófono se enciende aunque NDI esté apagado: la salida SRT lleva
-    // imagen y sonido, igual que la fuente NDI.
-    session.keepAudioForSrt = true
-    session.ensureAudioCapture()
-    srtTxDetail = ""
-    srtTxDiag = ""
-    srtTxNotice = null
-    srtTx.onStatus = { message ->
-        Handler(Looper.getMainLooper()).post { srtTxStatus = message }
-    }
-    srtTx.onWarning = { message ->
-        Handler(Looper.getMainLooper()).post { srtTxNotice = message }
-    }
-    srtTx.onError = { message ->
-        Handler(Looper.getMainLooper()).post {
-            srtTxStatus = ""
-            srtTxDetail = ""
-            srtTxRunning = false
-            // El aviso dice qué mirar del otro lado: casi siempre el modo del
-            // input SRT de vMix está al revés del que pide la URL.
-            srtTxNotice = srtErrorMessage(message, srtTxUrl, appContext)
-            session.keepAudioForSrt = false
-            session.releaseAudioCaptureIfIdle()
-        }
-    }
-    srtTx.onProgress = { mbps, rate ->
-        Handler(Looper.getMainLooper()).post {
-            // Los MB son los bytes que el socket ya confirmó: si suben, el
-            // receptor está recibiendo; si no, el corte es de red o de libsrt.
-            val mb = srtTx.sentBytes / 1_000_000f
-            srtTxDetail = String.format(
-                java.util.Locale.US, "%.1f Mb/s · %d fps · %.1f MB", mbps, rate, mb
-            )
-        }
-    }
-    srtTx.onDiagnostics = { message ->
-        Handler(Looper.getMainLooper()).post { srtTxDiag = message }
-    }
-    srtTx.onStopped = {
-        Handler(Looper.getMainLooper()).post {
-            srtTxRunning = false
-            session.keepAudioForSrt = false
-            session.releaseAudioCaptureIfIdle()
-        }
-    }
-    // El tamaño del codificador sale del primer cuadro y de la calidad elegida:
-    // si cambiás de lente, encuadre o calidad, se rehace solo sin cortar el socket.
-    srtTx.setVideoLimit(srtHeight, srtBitrate)
-    srtTx.start(srtTxUrl, fps)
-    srtTxRunning = true
 }
 
 private fun CameraUi.toggleRecording() {
@@ -1188,6 +1113,7 @@ private fun CameraUi.cycleLens(lifecycleOwner: LifecycleOwner) {
 private fun CameraUi.setFrame(fullSensor: Boolean, lifecycleOwner: LifecycleOwner) {
     if (this.fullSensor == fullSensor) return
     this.fullSensor = fullSensor
+    saveTransmissionSettings()
     restart(lifecycleOwner)
 }
 
@@ -1238,7 +1164,67 @@ private fun CameraUi.restart(lifecycleOwner: LifecycleOwner) {
     }, 280)
 }
 
-private fun sessionNdiName(): String = "NDI App"
+/** Nombre por defecto de la fuente cámara. */
+private const val defaultNdiName = "NDI For Android"
+
+/** Nombre limpio para NDI: sin espacios sobrantes y con un tope de 60 caracteres. */
+private fun cleanNdiName(raw: String): String =
+    raw.trim().replace('\n', ' ').take(60).ifBlank { defaultNdiName }
+
+/** Guarda en preferencias todo lo que se configura en «Ajustes NDI». */
+private fun CameraUi.saveTransmissionSettings() {
+    prefs.edit()
+        .putString("ndi_name", ndiName)
+        .putInt("quality_height", height)
+        .putInt("quality_fps", fps)
+        .putBoolean("full_sensor", fullSensor)
+        .putBoolean("with_audio", withAudio)
+        .putString("audio_source", audioSource.name)
+        .putFloat("audio_gain", audioGain)
+        .apply()
+}
+
+/** Renombra la fuente; al aire la emisión se reinicia para anunciar el nombre nuevo. */
+private fun CameraUi.setNdiName(raw: String, lifecycleOwner: LifecycleOwner) {
+    val clean = cleanNdiName(raw)
+    if (clean == ndiName) return
+    ndiName = clean
+    saveTransmissionSettings()
+    restart(lifecycleOwner)
+}
+
+/** Fija resolución y fps de la fuente y reinicia el pipeline si hace falta. */
+private fun CameraUi.setQuality(newHeight: Int, newFps: Int, lifecycleOwner: LifecycleOwner) {
+    if (height == newHeight && fps == newFps) return
+    height = newHeight
+    fps = newFps
+    saveTransmissionSettings()
+    restart(lifecycleOwner)
+}
+
+/** Enciende o apaga el micrófono de la fuente NDI. */
+private fun CameraUi.setAudioSource(source: AudioSource, lifecycleOwner: LifecycleOwner) {
+    when (source) {
+        AudioSource.MICROPHONE -> {
+            if (withAudio && !muted) return
+            withAudio = true
+            muted = false
+        }
+        AudioSource.SYSTEM -> {
+            if (!withAudio) return
+            withAudio = true
+            muted = false
+        }
+        AudioSource.MIXED -> {
+            if (withAudio && !muted) return
+            withAudio = true
+            muted = false
+        }
+    }
+    saveTransmissionSettings()
+    if (previewing) restart(lifecycleOwner) else session.setAudioEnabled(withAudio)
+}
+
 
 // ---------------------------------------------------------------- cámara ----
 
@@ -1289,7 +1275,7 @@ private fun CameraScreen(
             MulticastLock.ensure(context)
             val net = withContext(Dispatchers.IO) { localNetwork(context) }
             netWarning = when {
-                !net.wifi -> "NDI al aire sin Wi-Fi: la fuente no llega a la red"
+                !net.local -> "NDI al aire sin red local: la fuente no llega a la LAN"
                 !net.multicast -> "NDI al aire sin multicast: nadie puede descubrir la fuente"
                 net.address.isBlank() -> "NDI al aire sin dirección de red: no puede anunciarse"
                 else -> null
@@ -1360,13 +1346,6 @@ private fun CameraScreen(
         }
     }
 
-    LaunchedEffect(camera.srtTxNotice) {
-        if (camera.srtTxNotice != null) {
-            delay(7000)
-            camera.srtTxNotice = null
-        }
-    }
-
     if (!granted) {
         Column(
             Modifier.fillMaxSize().padding(24.dp),
@@ -1375,7 +1354,7 @@ private fun CameraScreen(
             Text("Permisos necesarios", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
             Text(
-                "NDI App necesita la cámara y el micrófono para crear la fuente NDI.",
+                "NDI For Android necesita la cámara y el micrófono para crear la fuente NDI.",
                 color = NdiGlass.Muted
             )
             Spacer(Modifier.height(16.dp))
@@ -1441,38 +1420,6 @@ private fun CameraScreen(
                     .padding(top = 88.dp, start = 12.dp, end = 12.dp)
                     .widthIn(max = 360.dp)
             )
-        }
-
-        // Salida SRT: dice si conectó, el caudal real o el motivo del fallo, y
-        // debajo el estado del socket con los contadores del envío.
-        if (camera.srtTxRunning || camera.srtTxStatus.isNotBlank() ||
-            camera.srtTxDiag.isNotBlank()
-        ) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(start = 12.dp, top = 54.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                StatusPill(
-                    running = camera.srtTxRunning,
-                    text = buildString {
-                        append(camera.srtTxStatus.ifBlank { "SRT" })
-                        if (camera.srtTxDetail.isNotBlank()) {
-                            append(" · ").append(camera.srtTxDetail)
-                        }
-                    },
-                    modifier = Modifier.widthIn(max = 340.dp)
-                )
-                if (camera.srtTxDiag.isNotBlank()) {
-                    StatusPill(
-                        running = camera.srtTxRunning,
-                        text = camera.srtTxDiag,
-                        modifier = Modifier.widthIn(max = 340.dp)
-                    )
-                }
-            }
         }
 
         // Un toque enfoca ese punto; doble toque muestra u oculta los controles.
@@ -1564,13 +1511,6 @@ private fun CameraScreen(
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
                 }
-                camera.srtTxNotice?.let { message ->
-                    StatusPill(
-                        running = false,
-                        text = message,
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-                }
                 // Nivel del micrófono y ganancia de entrada, sobre el dock.
                 if (camera.withAudio && !camera.muted && camera.previewing) {
                     Row(
@@ -1598,6 +1538,7 @@ private fun CameraScreen(
                 if (camera.proOpen) {
                     ProStrip(
                         camera = camera,
+                        lifecycleOwner = lifecycleOwner,
                         modifier = Modifier.padding(bottom = 5.dp)
                     )
                 }
@@ -1634,18 +1575,15 @@ private fun CameraScreen(
                 onStream = {
                     if (camera.running) camera.stop() else camera.start(lifecycleOwner)
                 },
-                // El mismo chip silencia NDI y lo que suene en el monitor.
                 onAudio = {
                     if (camera.running) {
                         camera.muted = !camera.muted
                         camera.session.setMuted(camera.muted)
-                        monitorMuted.value = camera.muted
                     } else {
                         camera.withAudio = !camera.withAudio
-                        monitorMuted.value = !camera.withAudio
-                        // Con la cámara en vista previa el chip apaga también el
-                        // micrófono de la salida SRT.
+                        // Con la cámara en vista previa el chip apaga el micrófono.
                         camera.session.setAudioEnabled(camera.withAudio)
+                        camera.saveTransmissionSettings()
                     }
                 },
                 onFlip = {
@@ -1661,9 +1599,6 @@ private fun CameraScreen(
                 onQuality = { camera.cycleQuality(lifecycleOwner) },
                 // Solo oculta la interfaz: la emisión sigue activa.
                 onHide = { chrome = false },
-                showSrt = camera.srtTxUrl.isNotBlank(),
-                srtOn = camera.srtTxRunning,
-                onSrt = { camera.toggleSrtTx(lifecycleOwner) },
                 proOpen = camera.proOpen,
                 onPro = { camera.proOpen = !camera.proOpen }
             )
@@ -1967,10 +1902,7 @@ private fun ControlDock(
     onZoom: () -> Unit,
     onHide: () -> Unit,
     proOpen: Boolean,
-    onPro: () -> Unit,
-    showSrt: Boolean,
-    srtOn: Boolean,
-    onSrt: () -> Unit
+    onPro: () -> Unit
 ) {
     // En landscape hay sitio de sobra: el dock se limita a un ancho cómodo y
     // reparte las acciones a partes iguales para que no queden apretadas.
@@ -2022,10 +1954,7 @@ private fun ControlDock(
                 onZoom = onZoom,
                 onHide = onHide,
                 proOpen = proOpen,
-                onPro = onPro,
-                showSrt = showSrt,
-                srtOn = srtOn,
-                onSrt = onSrt
+                onPro = onPro
             )
         }
     }
@@ -2059,16 +1988,11 @@ private fun RowScope.DockItems(
     onZoom: () -> Unit,
     onHide: () -> Unit,
     proOpen: Boolean,
-    onPro: () -> Unit,
-    showSrt: Boolean,
-    srtOn: Boolean,
-    onSrt: () -> Unit
+    onPro: () -> Unit
 ) {
     val slot = if (wide) Modifier.weight(1f) else Modifier
     DockAction(DockIcon.GRID, "Grilla", grid, wide, slot, onGrid)
     StreamButton(streaming, wide, slot, onStream)
-    // Solo aparece cuando hay una salida SRT configurada.
-    if (showSrt) TxButton("SRT", srtOn, SrtOrange, wide, slot, onSrt)
     RecordButton(recording, wide, slot, onRecord)
     DockAction(DockIcon.MIC, "Mic", audio, wide, slot, onAudio)
     if (showTorch) {
@@ -2232,57 +2156,6 @@ private fun StreamButton(
             maxLines = 1,
             softWrap = false,
             color = if (streaming) NdiGlass.BlueBright else Color.White.copy(alpha = 0.72f)
-        )
-    }
-}
-
-/** Botón de salida en vivo: SRT en naranja, RTSP en verde. */
-@Composable
-private fun TxButton(
-    label: String,
-    active: Boolean,
-    accent: Color,
-    wide: Boolean,
-    slot: Modifier,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = slot
-            .then(if (wide) Modifier else Modifier.width(62.dp))
-            .clip(RoundedCornerShape(14.dp))
-            .clickable { onClick() }
-            .padding(vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            Modifier
-                .size(if (wide) 42.dp else 38.dp)
-                .background(
-                    if (active) accent else accent.copy(alpha = 0.16f),
-                    RoundedCornerShape(12.dp)
-                )
-                .border(
-                    1.dp,
-                    accent.copy(alpha = if (active) 0.95f else 0.5f),
-                    RoundedCornerShape(12.dp)
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                label,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Black,
-                color = if (active) Color(0xFF10161C) else accent
-            )
-        }
-        Spacer(Modifier.height(3.dp))
-        Text(
-            if (active) "Detener" else "Enviar",
-            fontSize = if (wide) 10.sp else 9.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            softWrap = false,
-            color = if (active) accent else Color.White.copy(alpha = 0.72f)
         )
     }
 }
@@ -2490,7 +2363,11 @@ private val proParams =
  * regla con marcas para ajustarlos con precisión mientras se emite.
  */
 @Composable
-private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
+private fun ProStrip(
+    camera: CameraUi,
+    lifecycleOwner: LifecycleOwner,
+    modifier: Modifier = Modifier
+) {
     Column(
         modifier
             .widthIn(max = 560.dp)
@@ -2505,6 +2382,18 @@ private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
+        // Botón NDI de la sección pro: pastilla de vidrio azul sobre el obturador.
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            NdiProPill(
+                running = camera.running,
+                onToggle = {
+                    if (camera.running) camera.stop() else camera.start(lifecycleOwner)
+                }
+            )
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -2537,6 +2426,53 @@ private fun ProStrip(camera: CameraUi, modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+}
+
+/** Pastilla azul de vidrio: abre o cierra la emisión NDI desde la tira pro. */
+@Composable
+private fun NdiProPill(running: Boolean, onToggle: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        Modifier
+            .clip(shape)
+            .background(
+                if (running) {
+                    Brush.horizontalGradient(
+                        listOf(NdiGlass.Blue, Color(0xFF0A4FB0))
+                    )
+                } else {
+                    Brush.horizontalGradient(
+                        listOf(
+                            NdiGlass.Blue.copy(alpha = 0.26f),
+                            NdiGlass.Blue.copy(alpha = 0.10f)
+                        )
+                    )
+                }
+            )
+            .border(
+                1.dp,
+                if (running) NdiGlass.BlueBright else NdiGlass.Blue.copy(alpha = 0.55f),
+                shape
+            )
+            .clickable { onToggle() }
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (running) Color.White else NdiGlass.BlueBright)
+        )
+        Text(
+            if (running) "NDI · EN VIVO" else "NDI · EMITIR",
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.4.sp,
+            color = Color.White
+        )
     }
 }
 
@@ -2768,6 +2704,353 @@ private fun VerticalZoom(
     }
 }
 
+// ------------------------------------------------------------ launcher -----
+
+/** Icono de una tarjeta del launcher, dibujado en Canvas (sin assets). */
+private enum class ToolGlyph { CAMERA, MONITOR, SCREEN, AUDIO, MEDIA, USB, ROUTER }
+
+private data class ToolEntry(
+    val title: String,
+    val subtitle: String,
+    val glyph: ToolGlyph,
+    val accent: Color,
+    val screen: Screen
+)
+
+// Acentos por herramienta: sirven para reconocer la tarjeta de un vistazo, sin
+// competir con los estados de tally (verde/rojo se reservan a señal y al aire).
+private val ToolBlue = Color(0xFF3E9BFF)
+private val ToolGreen = Color(0xFF54E0A1)
+private val ToolAmber = Color(0xFFFFC56B)
+private val ToolCyan = Color(0xFF55D8EF)
+private val ToolViolet = Color(0xFFB79BFF)
+private val ToolRose = Color(0xFFFF9F6B)
+private val ToolMint = Color(0xFF6FE3C4)
+
+/** Las herramientas de la suite, en el orden de la documentación de NDI. */
+private val toolEntries = listOf(
+    ToolEntry(
+        "Cámara NDI",
+        "El teléfono como fuente de video y audio por la red",
+        ToolGlyph.CAMERA, ToolBlue, Screen.CAMERA
+    ),
+    ToolEntry(
+        "Monitor NDI",
+        "Ver y escuchar cualquier fuente de la red",
+        ToolGlyph.MONITOR, ToolGreen, Screen.MONITOR
+    ),
+    ToolEntry(
+        "Screencast NDI",
+        "Compartir la pantalla con el audio del sistema",
+        ToolGlyph.SCREEN, ToolAmber, Screen.SCREEN
+    ),
+    ToolEntry(
+        "Audio NDI",
+        "Micrófono o archivo como fuente de solo audio",
+        ToolGlyph.AUDIO, ToolCyan, Screen.AUDIO
+    ),
+    ToolEntry(
+        "Multimedia NDI",
+        "Videos, fotos y listas emitidas por NDI",
+        ToolGlyph.MEDIA, ToolViolet, Screen.MULTIMEDIA
+    ),
+    ToolEntry(
+        "Cámara UVC NDI",
+        "Una capturadora USB como fuente NDI",
+        ToolGlyph.USB, ToolRose, Screen.UVC
+    ),
+    ToolEntry(
+        "Router NDI",
+        "Cada fuente de la red sale con el nombre que elijas",
+        ToolGlyph.ROUTER, ToolMint, Screen.ROUTER
+    )
+)
+
+/** Pantalla de inicio: las tarjetas de las seis herramientas. */
+@Composable
+private fun ToolsHome(onOpen: (Screen) -> Unit, onMenu: () -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Herramientas",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "NDI For Android",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                color = NdiGlass.Text
+            )
+            Text(
+                "Emitir, monitorear y capturar sobre la misma red, sin cables ni capturadoras.",
+                fontSize = 13.sp,
+                color = NdiGlass.Muted,
+                lineHeight = 18.sp
+            )
+
+            toolEntries.chunked(2).forEach { pair ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    pair.forEach { entry ->
+                        ToolTile(entry, Modifier.weight(1f)) { onOpen(entry.screen) }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+
+            Text(
+                "NDI® es una marca registrada de Vizrt NDI AB. Esta app no está afiliada a " +
+                    "Vizrt ni a la suite NDI Tools.",
+                fontSize = 11.sp,
+                color = NdiGlass.Muted.copy(alpha = 0.75f),
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+    }
+}
+
+/** Tarjeta de una herramienta: icono con acento, nombre y para qué sirve. */
+@Composable
+private fun ToolTile(entry: ToolEntry, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Column(
+        modifier
+            .heightIn(min = 136.dp)
+            .glassSurface(
+                shape = RoundedCornerShape(20.dp),
+                tint = entry.accent,
+                fillAlpha = 0.10f,
+                strokeAlpha = 0.30f,
+                elevation = 8
+            )
+            .clickable { onClick() }
+            .padding(14.dp)
+    ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(entry.accent.copy(alpha = 0.16f))
+                .border(
+                    1.dp,
+                    entry.accent.copy(alpha = 0.38f),
+                    RoundedCornerShape(12.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.size(20.dp)) { drawToolGlyph(entry.glyph, entry.accent) }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            entry.title,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = NdiGlass.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            entry.subtitle,
+            fontSize = 11.5.sp,
+            lineHeight = 15.sp,
+            color = NdiGlass.Muted,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Glifos de línea de las tarjetas. Todo se dibuja: la app no lleva iconos extra. */
+private fun DrawScope.drawToolGlyph(glyph: ToolGlyph, color: Color) {
+    val w = size.width
+    val h = size.height
+    val line = Stroke(width = (w * 0.09f).coerceAtLeast(1.2f), cap = StrokeCap.Round)
+    val thin = Stroke(width = (w * 0.07f).coerceAtLeast(1f), cap = StrokeCap.Round)
+    when (glyph) {
+        ToolGlyph.CAMERA -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.04f, h * 0.20f),
+                size = Size(w * 0.92f, h * 0.58f),
+                cornerRadius = CornerRadius(w * 0.14f),
+                style = line
+            )
+            drawCircle(color, radius = w * 0.15f, center = Offset(w * 0.5f, h * 0.49f), style = line)
+            drawLine(
+                color,
+                Offset(w * 0.24f, h * 0.90f),
+                Offset(w * 0.76f, h * 0.90f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.MONITOR -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.04f, h * 0.12f),
+                size = Size(w * 0.92f, h * 0.62f),
+                cornerRadius = CornerRadius(w * 0.10f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.5f, h * 0.74f),
+                Offset(w * 0.5f, h * 0.90f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.28f, h * 0.92f),
+                Offset(w * 0.72f, h * 0.92f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.SCREEN -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.06f, h * 0.10f),
+                size = Size(w * 0.88f, h * 0.72f),
+                cornerRadius = CornerRadius(w * 0.10f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.36f, h * 0.46f),
+                Offset(w * 0.64f, h * 0.46f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.5f, h * 0.30f),
+                Offset(w * 0.5f, h * 0.62f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.AUDIO -> {
+            val bars = listOf(0.42f, 0.72f, 0.98f, 0.64f)
+            bars.forEachIndexed { index, height ->
+                val x = w * (0.18f + index * 0.22f)
+                drawLine(
+                    color,
+                    Offset(x, h * 0.5f - h * height * 0.34f),
+                    Offset(x, h * 0.5f + h * height * 0.34f),
+                    strokeWidth = thin.width,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+        ToolGlyph.MEDIA -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.06f, h * 0.14f),
+                size = Size(w * 0.88f, h * 0.72f),
+                cornerRadius = CornerRadius(w * 0.12f),
+                style = line
+            )
+            val play = Path().apply {
+                moveTo(w * 0.42f, h * 0.34f)
+                lineTo(w * 0.42f, h * 0.66f)
+                lineTo(w * 0.66f, h * 0.5f)
+                close()
+            }
+            drawPath(play, color)
+        }
+        ToolGlyph.USB -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.30f, h * 0.52f),
+                size = Size(w * 0.40f, h * 0.34f),
+                cornerRadius = CornerRadius(w * 0.08f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.40f, h * 0.52f),
+                Offset(w * 0.40f, h * 0.34f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.60f, h * 0.52f),
+                Offset(w * 0.60f, h * 0.34f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.30f, h * 0.20f),
+                Offset(w * 0.70f, h * 0.20f),
+                strokeWidth = line.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.50f, h * 0.86f),
+                Offset(w * 0.50f, h * 0.96f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+        }
+        ToolGlyph.ROUTER -> {
+            drawCircle(
+                color,
+                radius = w * 0.11f,
+                center = Offset(w * 0.20f, h * 0.50f),
+                style = line
+            )
+            drawCircle(
+                color,
+                radius = w * 0.11f,
+                center = Offset(w * 0.80f, h * 0.24f),
+                style = line
+            )
+            drawCircle(
+                color,
+                radius = w * 0.11f,
+                center = Offset(w * 0.80f, h * 0.76f),
+                style = line
+            )
+            drawLine(
+                color,
+                Offset(w * 0.30f, h * 0.44f),
+                Offset(w * 0.70f, h * 0.30f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color,
+                Offset(w * 0.30f, h * 0.56f),
+                Offset(w * 0.70f, h * 0.70f),
+                strokeWidth = thin.width,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
 // ------------------------------------------------------------------ menú ----
 
 @Composable
@@ -2793,12 +3076,12 @@ private fun MenuSheet(
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text(
-                        "NDI App",
+                        "NDI For Android",
                         style = MaterialTheme.typography.titleMedium,
                         color = NdiGlass.Text
                     )
                     Text(
-                        if (version.isBlank()) "Cámara y pantalla NDI" else "SDK $version",
+                        if (version.isBlank()) "Herramientas NDI" else "NDI $version",
                         style = MaterialTheme.typography.labelSmall,
                         color = NdiGlass.Muted
                     )
@@ -2816,6 +3099,12 @@ private fun MenuSheet(
                     .verticalScroll(rememberScrollState())
             ) {
                 MenuEntry(
+                    icon = DockIcon.GRID,
+                    title = "Inicio",
+                    subtitle = "Las herramientas de la suite",
+                    selected = screen == Screen.HOME
+                ) { onSelect(Screen.HOME) }
+                MenuEntry(
                     icon = DockIcon.HIDE,
                     title = "Monitor NDI",
                     subtitle = "Ver las fuentes NDI de la red",
@@ -2827,6 +3116,12 @@ private fun MenuSheet(
                     subtitle = "Transmitir la cámara como fuente NDI",
                     selected = screen == Screen.CAMERA
                 ) { onSelect(Screen.CAMERA) }
+                MenuEntry(
+                    icon = DockIcon.SETTINGS,
+                    title = "Ajustes NDI",
+                    subtitle = "Nombre, calidad y audio de la emisión",
+                    selected = screen == Screen.SETTINGS
+                ) { onSelect(Screen.SETTINGS) }
                 MenuEntry(
                     icon = DockIcon.GRID,
                     title = "Pantalla",
@@ -2847,22 +3142,22 @@ private fun MenuSheet(
                 ) { onSelect(Screen.AUDIO) }
                 MenuEntry(
                     icon = DockIcon.GRID,
-                    title = "Mezclador",
-                    subtitle = "Dos entradas con CUT y fade por NDI",
-                    selected = screen == Screen.MIXER
-                ) { onSelect(Screen.MIXER) }
+                    title = "Router",
+                    subtitle = "Reemitir fuentes NDI con otro nombre",
+                    selected = screen == Screen.ROUTER
+                ) { onSelect(Screen.ROUTER) }
+                MenuEntry(
+                    icon = DockIcon.SETTINGS,
+                    title = "Descubrimiento",
+                    subtitle = "IPs extra y servidor NDI Discovery",
+                    selected = screen == Screen.DISCOVERY
+                ) { onSelect(Screen.DISCOVERY) }
                 MenuEntry(
                     icon = DockIcon.MEDIA,
                     title = "Captura UVC",
                     subtitle = "Cámara USB como fuente NDI",
                     selected = screen == Screen.UVC
                 ) { onSelect(Screen.UVC) }
-                MenuEntry(
-                    icon = DockIcon.SETTINGS,
-                    title = "SRT",
-                    subtitle = "URL de la salida SRT de la cámara",
-                    selected = screen == Screen.SRT
-                ) { onSelect(Screen.SRT) }
             }
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
             Spacer(Modifier.height(10.dp))
@@ -2872,67 +3167,6 @@ private fun MenuSheet(
                 color = NdiGlass.Muted.copy(alpha = 0.8f)
             )
         }
-    }
-}
-
-/**
- * Configuración de la salida SRT desde el menú. La URL se guarda y con eso
- * aparece el botón naranja en la cámara; sin URL no hay botón.
- */
-@Composable
-private fun OutboundPanel(srtUrl: String, onSrtUrl: (String) -> Unit) {
-    var draft by remember(srtUrl) { mutableStateOf(srtUrl) }
-    Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Salida SRT",
-                style = MaterialTheme.typography.labelLarge,
-                color = SrtOrange,
-                modifier = Modifier.weight(1f)
-            )
-            GlassChip("Guardar", draft.trim() == srtUrl, accent = SrtOrange) {
-                onSrtUrl(draft)
-            }
-        }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp)
-                .glassSurface(
-                    shape = RoundedCornerShape(14.dp),
-                    fillAlpha = 0.08f,
-                    elevation = 3
-                )
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(Modifier.weight(1f)) {
-                if (draft.isEmpty()) {
-                    Text(
-                        "srt://host:9000?mode=caller",
-                        color = NdiGlass.Muted,
-                        fontSize = 13.sp
-                    )
-                }
-                androidx.compose.foundation.text.BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        color = NdiGlass.Text,
-                        fontSize = 13.sp
-                    ),
-                    cursorBrush = androidx.compose.ui.graphics.SolidColor(SrtOrange)
-                )
-            }
-        }
-        Text(
-            "H.264 y AAC (micrófono) en MPEG-TS. Con la URL guardada aparece el botón "
-                + "naranja en la cámara: ?mode=caller cuando el receptor escucha (vMix) "
-                + "y ?mode=listener cuando el receptor se conecta al teléfono.",
-            style = MaterialTheme.typography.labelSmall,
-            color = NdiGlass.Muted
-        )
     }
 }
 
@@ -3337,7 +3571,7 @@ private fun ScreenTab(onMenu: () -> Unit) {
                     color = NdiGlass.Muted
                 )
                 Text(
-                    "La fuente aparece como «NDI App Pantalla».",
+                    "La fuente aparece como «NDI For Android Pantalla».",
                     style = MaterialTheme.typography.bodySmall,
                     color = NdiGlass.Muted
                 )
@@ -3364,7 +3598,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
     var proxy by remember { mutableStateOf(false) }
     // Caudal medido con el flujo completo, para decir en pantalla cuánto baja el proxy.
     var nativeMbps by remember { mutableStateOf(0f) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", false)) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
     var guides by remember { mutableIntStateOf(0) }
     val activity = LocalContext.current as? Activity
     val context = LocalContext.current
@@ -3379,26 +3613,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
         mutableStateOf(prefs.getStringSet("ips", emptySet())?.sorted().orEmpty())
     }
     var newIp by remember { mutableStateOf("") }
-    // Recepción de red: RTSP (verde) o SRT (naranja), con la URL de cada uno.
-    var rxMode by rememberSaveable {
-        mutableStateOf(prefs.getString("rxmode", "rtsp").orEmpty())
-    }
-    var rtspUrl by rememberSaveable {
-        mutableStateOf(prefs.getString("rtsp", "").orEmpty())
-    }
-    var srtUrl by rememberSaveable {
-        mutableStateOf(prefs.getString("srt", "").orEmpty())
-    }
-    val rxUrl = if (rxMode == "srt") srtUrl else rtspUrl
-    var player by remember { mutableStateOf<ExoPlayer?>(null) }
-    var rtspError by remember { mutableStateOf<String?>(null) }
-    var streamReady by remember { mutableStateOf(false) }
     val openSource: (NdiSource) -> Unit = { chosen ->
-        // Si quedaba una escucha SRT esperando al emisor, se corta.
-        SrtNative.cancel()
-        player?.release()
-        player = null
-        rtspError = null
         playing = chosen
         // 720p/540p piden además el flujo proxy: sin eso sólo bajarían los píxeles
         // del teléfono y el caudal de red seguiría siendo el de la fuente.
@@ -3428,65 +3643,6 @@ private fun MonitorTab(onMenu: () -> Unit) {
         }
     }
 
-    /** Reproduce una URL rtsp:// o srt:// en el monitor. */
-    val playStream: (String) -> Unit = { raw ->
-        val address = raw.trim()
-        if (address.isNotEmpty()) {
-            // La escucha SRT anterior puede estar bloqueada esperando al emisor.
-            SrtNative.cancel()
-            player?.release()
-            rtspError = null
-            streamReady = false
-            playing = null
-            frame = null
-            receiver.stop()
-            val isSrt = address.startsWith("srt://", ignoreCase = true)
-            val built = ExoPlayer.Builder(context).build()
-            if (isSrt) {
-                // SRT sólo transporta bytes: se lee el MPEG-TS con ExoPlayer.
-                built.setMediaSource(
-                    ProgressiveMediaSource.Factory(SrtDataSource.Factory())
-                        .createMediaSource(ExoMediaItem.fromUri(address))
-                )
-            } else {
-                built.setMediaItem(ExoMediaItem.fromUri(address))
-            }
-            built.volume = if (monitorMuted.value) 0f else 1f
-            built.playWhenReady = true
-            built.addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    // El código de ExoPlayer no dice nada: el motivo real de SRT
-                    // (puerto ocupado, emisor ausente, flujo inválido) va en la causa.
-                    val detail = error.cause?.message?.trim()?.take(140)
-                    rtspError = if (detail.isNullOrEmpty()) {
-                        error.errorCodeName
-                    } else {
-                        "${error.errorCodeName}: $detail"
-                    }
-                }
-
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (state == Player.STATE_READY) streamReady = true
-                }
-            })
-            built.prepare()
-            player = built
-            prefs.edit().putString(if (isSrt) "srt" else "rtsp", address).apply()
-        }
-    }
-
-    // El chip de audio de la cámara también enmudece lo que suena acá.
-    LaunchedEffect(monitorMuted.value, player) {
-        player?.volume = if (monitorMuted.value) 0f else 1f
-    }
-    val stopRtsp: () -> Unit = {
-        SrtNative.cancel()
-        player?.release()
-        player = null
-        rtspError = null
-        streamReady = false
-    }
-
     // Pantalla completa y vista limpia ocultan cabecera, lista y barras del sistema.
     LaunchedEffect(fullscreen, clean) {
         setSystemBarsVisible(activity, !(fullscreen || clean))
@@ -3514,11 +3670,12 @@ private fun MonitorTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
+        // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
         NdiDiscovery.start()
         while (true) {
             // Con datos móviles activos los sockets del proceso tienen que
-            // quedar en la Wi-Fi o el anuncio de las fuentes no llega.
-            withContext(Dispatchers.IO) { ensureWifiBinding(context) }
+            // quedar en una placa local o el anuncio de las fuentes no llega.
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
             // La búsqueda corre en su propio hilo: acá sólo se lee lo último
             // encontrado, sin esperas que vacíen la lista.
             sources = NdiDiscovery.sources()
@@ -3531,8 +3688,6 @@ private fun MonitorTab(onMenu: () -> Unit) {
         onDispose {
             monitorClean.value = false
             receiver.stop()
-            SrtNative.cancel()
-            player?.release()
             // El finder es compartido y no se destruye: cerrarlo con una
             // búsqueda en vuelo hacía caer libndi en su propio hilo.
         }
@@ -3571,19 +3726,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
                 ) {
                     val current = frame
                     val tick = frameSeq
-                    val rtspPlayer = player
-                    if (rtspPlayer != null) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    useController = false
-                                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                                }
-                            },
-                            update = { view -> view.player = rtspPlayer },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else if (current != null) {
+                    if (current != null) {
                         AndroidView(
                             factory = { ctx -> NdiVideoView(ctx) },
                             update = { view -> if (tick >= 0) view.setFrame(current) },
@@ -3602,12 +3745,8 @@ private fun MonitorTab(onMenu: () -> Unit) {
                         ) {
                             GlassChip("Menú", false) { onMenu() }
                             StatusPill(
-                                running = playing != null || player != null,
-                                text = playing?.name ?: when {
-                                    player != null && rxMode == "srt" -> "SRT"
-                                    player != null -> "RTSP"
-                                    else -> "Monitor NDI"
-                                }
+                                running = playing != null,
+                                text = playing?.name ?: "Monitor NDI"
                             )
                         }
                         Row(
@@ -3617,7 +3756,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (playing != null || player != null) {
+                            if (playing != null) {
                                 GlassChip("PiP", pipActive.value) { enterPip(activity) }
                                 GlassChip("Vista limpia", false) { clean = true }
                                 GlassChip(
@@ -3672,83 +3811,6 @@ private fun MonitorTab(onMenu: () -> Unit) {
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    GlassPanel {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "Recepción",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = NdiGlass.Text,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                GlassChip("RTSP", rxMode == "rtsp", accent = RtspGreen) {
-                                    if (player == null) rxMode = "rtsp"
-                                }
-                                GlassChip("SRT", rxMode == "srt", accent = SrtOrange) {
-                                    if (player == null) rxMode = "srt"
-                                }
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            GlassChip(if (player != null) "Parar" else "Ver", player != null) {
-                                if (player != null) {
-                                    stopRtsp()
-                                } else {
-                                    prefs.edit().putString("rxmode", rxMode).apply()
-                                    playStream(rxUrl)
-                                }
-                            }
-                        }
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(top = 10.dp)
-                                .glassSurface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    fillAlpha = 0.08f,
-                                    elevation = 3
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(Modifier.weight(1f)) {
-                                if (rxUrl.isEmpty()) {
-                                    Text(
-                                        if (rxMode == "srt") "srt://host:9000"
-                                        else "rtsp://usuario:clave@host:554/stream",
-                                        color = NdiGlass.Muted,
-                                        fontSize = 13.sp
-                                    )
-                                }
-                                androidx.compose.foundation.text.BasicTextField(
-                                    value = rxUrl,
-                                    onValueChange = { value ->
-                                        if (rxMode == "srt") srtUrl = value else rtspUrl = value
-                                    },
-                                    singleLine = true,
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                        color = NdiGlass.Text,
-                                        fontSize = 13.sp
-                                    ),
-                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(
-                                        NdiGlass.BlueBright
-                                    )
-                                )
-                            }
-                        }
-                        Text(
-                            rtspError?.let { if (rxMode == "srt") "SRT: $it" else "RTSP: $it" }
-                                ?: if (rxMode == "srt" && player != null && !streamReady) {
-                                    "Esperando al emisor SRT en ese puerto…"
-                                } else if (rxMode == "srt") {
-                                    "Pegá una URL srt:// (MPEG-TS) y tocá Ver."
-                                } else {
-                                    "Pegá una URL rtsp:// y tocá Ver."
-                                },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = NdiGlass.Muted
-                        )
-                    }
-
                     GlassPanel {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -3840,13 +3902,14 @@ private fun MonitorTab(onMenu: () -> Unit) {
 
                         if (sources.isEmpty()) {
                             Text(
-                                if (!net.wifi) {
-                                    "Estás en datos móviles: conectate a la misma Wi-Fi que " +
-                                        "la PC para ver sus fuentes NDI."
+                                if (!net.local) {
+                                    "Estás en datos móviles: conectate a la misma red que la " +
+                                        "PC (Wi-Fi o cable) para ver sus fuentes NDI."
                                 } else {
                                     "Buscando fuentes NDI en " +
                                         net.address.ifBlank { "la red local" } +
-                                        "… revisá que la PC esté en esa misma red."
+                                        "… revisá que la PC esté en esa misma red y que el " +
+                                        "multicast no esté bloqueado."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = NdiGlass.Muted
@@ -3943,6 +4006,12 @@ private fun MonitorTab(onMenu: () -> Unit) {
                             newIp = ""
                         }
                     }
+
+                    Text(
+                        "Las IPs extra o el servidor NDI Discovery se configuran una sola vez para toda la app, en «Descubrimiento» (menú).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted
+                    )
 
                     manualIps.forEach { address ->
                         Row(
@@ -4112,1506 +4181,6 @@ private class NdiVideoView(context: Context) : android.view.View(context) {
     }
 }
 
-// --------------------------------------------------------------- mezclador --
-
-/**
- * Mezclador de dos entradas: la cámara de la app (A) y una fuente NDI (B).
- *
- * El programa sale por una sola fuente NDI compuesta en GL: mientras la mezcla
- * está al aire, la cámara deja de emitir por su cuenta y sus cuadros entran al
- * compositor. A y B eligen la vista previa; CUT y FADE la ponen en el aire.
- */
-@Composable
-private fun MixerTab(
-    camera: CameraUi,
-    lifecycleOwner: LifecycleOwner,
-    onMenu: () -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val receiver = remember { NdiReceiverController() }
-    val engine = remember { MixerEngine(context) }
-
-    var granted by remember { mutableStateOf(hasCameraPermissions(context)) }
-    val launcher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        granted = hasCameraPermissions(context)
-    }
-
-    var sources by remember { mutableStateOf(emptyList<NdiSource>()) }
-    var source by remember { mutableStateOf<NdiSource?>(null) }
-    var running by remember { mutableStateOf(false) }
-    var starting by remember { mutableStateOf(false) }
-    var program by remember { mutableIntStateOf(GlCompositor.INPUT_A) }
-    var preview by remember { mutableIntStateOf(GlCompositor.INPUT_A) }
-    var mix by remember { mutableFloatStateOf(0f) }
-    var fadeMs by remember { mutableIntStateOf(500) }
-    var status by remember { mutableStateOf("Elegí la entrada B y arrancá la mezcla") }
-    var frame by remember { mutableStateOf<Bitmap?>(null) }
-    var cameraLive by remember { mutableStateOf(false) }
-    var ndiLive by remember { mutableStateOf(false) }
-    var micInput by remember { mutableStateOf("") }
-    var audioLevels by remember { mutableStateOf(AudioMixer.Levels()) }
-    var micGain by remember { mutableFloatStateOf(1f) }
-    var ndiGain by remember { mutableFloatStateOf(1f) }
-    var micOpen by remember { mutableStateOf(true) }
-    var ndiOpen by remember { mutableStateOf(true) }
-    var layerMode by remember { mutableIntStateOf(GlCompositor.LAYER_MIX) }
-    var pipScale by remember { mutableFloatStateOf(0.34f) }
-    var overlayScale by remember { mutableFloatStateOf(1f) }
-    var layerAnchor by remember { mutableIntStateOf(GlCompositor.ANCHOR_BOTTOM_RIGHT) }
-    var layerOpacity by remember { mutableFloatStateOf(1f) }
-    var layerBorder by remember { mutableStateOf(true) }
-    var keyMode by remember { mutableIntStateOf(GlCompositor.KEY_OFF) }
-    var keyColor by remember { mutableIntStateOf(mixerKeyColors[0].second) }
-    var keySimilarity by remember { mutableFloatStateOf(0.18f) }
-    var keySoftness by remember { mutableFloatStateOf(0.12f) }
-    var recording by remember { mutableStateOf(false) }
-    var recordSeconds by remember { mutableIntStateOf(0) }
-    var recordFile by remember { mutableStateOf<String?>(null) }
-    var apiRunning by remember { mutableStateOf(false) }
-    var apiAddress by remember { mutableStateOf("") }
-    val api = remember { MixerApi() }
-    val apiHandler = remember { Handler(Looper.getMainLooper()) }
-
-    val layerScale =
-        if (layerMode == GlCompositor.LAYER_OVERLAY) overlayScale else pipScale
-    val transitionEnabled = running && layerMode == GlCompositor.LAYER_MIX
-
-    val outputHeight = if (camera.height >= 1080) 1080 else 720
-    val outputWidth = outputHeight * 16 / 9
-
-    LaunchedEffect(Unit) {
-        if (!granted) launcher.launch(requiredPermissions)
-    }
-
-    // La cámara es la entrada A: se abre acá si todavía no estaba encendida.
-    LaunchedEffect(granted) {
-        if (!granted) return@LaunchedEffect
-        if (!camera.previewing) {
-            withContext(Dispatchers.IO) { ensureWifiBinding(context) }
-            MulticastLock.ensure(context)
-            camera.openPreview(lifecycleOwner)
-        }
-    }
-
-    DisposableEffect(Unit) {
-        engine.onPreview = { bitmap -> frame = bitmap }
-        engine.onStatus = { message -> status = message }
-        engine.onAudioLevels = { levels -> audioLevels = levels }
-        onDispose {
-            // Al salir, la cámara vuelve a mandar directo a NDI si sigue abierta.
-            camera.session.onRgbaFrame = null
-            receiver.onRgbaFrame = null
-            receiver.stop()
-            engine.stop()
-        }
-    }
-
-    // Con la mezcla al aire hay una sola salida: el programa.
-    LaunchedEffect(running) {
-        camera.session.onRgbaFrame = if (running) {
-            { rgba, width, height -> engine.submitCamera(rgba, width, height) }
-        } else {
-            null
-        }
-    }
-
-    LaunchedEffect(running) {
-        while (running) {
-            mix = engine.mix
-            cameraLive = engine.cameraFrames > 0
-            ndiLive = engine.ndiFrames > 0
-            micInput = engine.micInput
-            delay(150)
-        }
-        mix = 0f
-        cameraLive = false
-        ndiLive = false
-        recording = false
-        audioLevels = AudioMixer.Levels()
-    }
-
-    // Las capas se aplican al compositor al cambiar y al arrancar la mezcla.
-    LaunchedEffect(
-        running, layerMode, layerScale, layerAnchor, layerOpacity, layerBorder
-    ) {
-        if (!running) return@LaunchedEffect
-        engine.setLayerMode(layerMode)
-        engine.setLayerScale(layerScale)
-        engine.setLayerAnchor(layerAnchor)
-        engine.setLayerOpacity(layerOpacity)
-        engine.setLayerBorder(layerBorder)
-    }
-
-    // El keyer se reaplica al cambiar y al arrancar la mezcla.
-    LaunchedEffect(running, keyMode, keyColor, keySimilarity, keySoftness) {
-        if (!running) return@LaunchedEffect
-        val rgb = keyColorRgb(keyColor)
-        engine.setKey(keyMode, rgb[0], rgb[1], rgb[2], keySimilarity, keySoftness)
-    }
-
-    LaunchedEffect(recording) {
-        while (recording) {
-            recordSeconds = engine.recordingSeconds
-            delay(500)
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        NdiDiscovery.start()
-        while (true) {
-            withContext(Dispatchers.IO) { ensureWifiBinding(context) }
-            sources = NdiDiscovery.sources()
-            MulticastLock.ensure(context)
-            delay(800)
-        }
-    }
-
-    // La entrada B entrega sus cuadros crudos al compositor, sin Bitmap de por medio.
-    LaunchedEffect(source) {
-        receiver.stop()
-        receiver.onRgbaFrame = null
-        val chosen = source ?: return@LaunchedEffect
-        receiver.onRgbaFrame = { rgba, width, height ->
-            engine.submitNdi(rgba, width, height)
-        }
-        receiver.start(
-            scope = scope,
-            source = chosen,
-            audioEnabled = { false },
-            onFrame = null,
-            // El audio de B no se reproduce acá: entra a la mezcla y sale por NDI.
-            onAudio = { pcm, samples, channels, rate ->
-                engine.submitNdiAudio(pcm, samples, channels, rate)
-            }
-        )
-    }
-
-    val toggleMix: () -> Unit = {
-        if (running) {
-            engine.stop()
-            running = false
-            starting = false
-            recording = false
-            program = GlCompositor.INPUT_A
-            preview = GlCompositor.INPUT_A
-            frame = null
-            status = "Mezcla detenida"
-        } else if (granted && !starting) {
-            // La fuente directa de la cámara se apaga: el programa la reemplaza.
-            if (camera.running) camera.stop()
-            starting = true
-            val width = outputWidth
-            val height = outputHeight
-            val fps = camera.fps
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    engine.start(width, height, fps)
-                }
-                running = ok
-                starting = false
-                program = GlCompositor.INPUT_A
-                preview = GlCompositor.INPUT_A
-                status = if (ok) {
-                    "Programa al aire: «NDI App (Mezcla)» · audio A+B"
-                } else {
-                    "No se pudo arrancar la mezcla"
-                }
-            }
-        }
-    }
-
-    // Con capas la base es A: el cruce vuelve a A para no quedar en B a medias.
-    val selectLayerMode: (Int) -> Unit = { mode ->
-        layerMode = mode
-        if (mode != GlCompositor.LAYER_MIX) {
-            engine.cutTo(GlCompositor.INPUT_A)
-            program = GlCompositor.INPUT_A
-            preview = GlCompositor.INPUT_A
-        }
-    }
-
-    val startProgramRecording: () -> Unit = {
-        if (!running) {
-            status = "Arrancá la mezcla para grabar el programa"
-        } else if (!recording) {
-            val ok = engine.startRecording()
-            recording = ok
-            if (ok) {
-                recordSeconds = 0
-                recordFile = null
-            }
-        }
-    }
-
-    val stopProgramRecording: () -> Unit = {
-        if (recording) {
-            recordFile = engine.stopRecording()?.absolutePath
-            recording = false
-        }
-    }
-
-    // Lo mismo que los botones, pero por HTTP desde otro equipo de la red.
-    val apiCommand: (String, Map<String, String>) -> String = command@{ path, params ->
-        fun param(name: String): String? = params[name]?.trim()?.takeIf { it.isNotEmpty() }
-        fun flag(name: String, fallback: Boolean): Boolean = when (param(name)?.lowercase()) {
-            null -> fallback
-            "1", "true", "on", "si", "sí", "yes" -> true
-            "0", "false", "off", "no" -> false
-            else -> fallback
-        }
-        fun number(name: String, fallback: Float): Float =
-            param(name)?.replace(',', '.')?.toFloatOrNull() ?: fallback
-        fun slotOf(): Int =
-            if (param("input")?.lowercase() == "b") GlCompositor.INPUT_B
-            else GlCompositor.INPUT_A
-        fun slotName(slot: Int): String = if (slot == GlCompositor.INPUT_B) "B" else "A"
-        fun ok(body: String = ""): String = "{\"ok\":true" + body + "}"
-
-        when (path) {
-            "/status" -> ok(
-                ",\"running\":$running" +
-                    ",\"program\":\"${slotName(program)}\"" +
-                    ",\"mix\":${(mix * 100).roundToInt() / 100f}" +
-                    ",\"layer\":\"${mixerLayerLabel(layerMode)}\"" +
-                    ",\"key\":\"${mixerKeyLabel(keyMode)}\"" +
-                    ",\"recording\":$recording" +
-                    ",\"recordSeconds\":$recordSeconds" +
-                    ",\"recordFile\":\"${recordFile.orEmpty()}\"" +
-                    ",\"micGain\":$micGain,\"ndiGain\":$ndiGain" +
-                    ",\"micOpen\":$micOpen,\"ndiOpen\":$ndiOpen" +
-                    ",\"api\":\"$apiAddress\""
-            )
-
-            "/cut", "/fade" -> {
-                if (!running) return@command "{\"ok\":false,\"error\":\"la mezcla no está al aire\"}"
-                if (layerMode != GlCompositor.LAYER_MIX) {
-                    return@command "{\"ok\":false,\"error\":\"el programa está en capas; pasá a mix\"}"
-                }
-                val slot = slotOf()
-                if (path == "/cut") {
-                    engine.cutTo(slot)
-                } else {
-                    val milliseconds = (param("ms")?.toIntOrNull() ?: fadeMs).coerceIn(0, 5000)
-                    engine.fadeTo(slot, milliseconds)
-                }
-                program = slot
-                preview = slot
-                ok(",\"program\":\"${slotName(slot)}\"")
-            }
-
-            "/layer" -> {
-                val mode = when (param("mode")?.lowercase()) {
-                    "mix" -> GlCompositor.LAYER_MIX
-                    "pip" -> GlCompositor.LAYER_PIP
-                    "overlay" -> GlCompositor.LAYER_OVERLAY
-                    null -> layerMode
-                    else -> return@command "{\"ok\":false,\"error\":\"mode debe ser mix, pip u overlay\"}"
-                }
-                layerMode = mode
-                if (mode != GlCompositor.LAYER_MIX) {
-                    engine.cutTo(GlCompositor.INPUT_A)
-                    program = GlCompositor.INPUT_A
-                    preview = GlCompositor.INPUT_A
-                }
-                param("scale")?.replace(',', '.')?.toFloatOrNull()?.let { scale ->
-                    if (mode == GlCompositor.LAYER_OVERLAY) {
-                        overlayScale = scale.coerceIn(0.5f, 1.1f)
-                    } else {
-                        pipScale = scale.coerceIn(0.15f, 0.6f)
-                    }
-                }
-                param("anchor")?.let { value ->
-                    layerAnchor = when (value.lowercase()) {
-                        "tl", "arriba-izquierda" -> GlCompositor.ANCHOR_TOP_LEFT
-                        "tr", "arriba-derecha" -> GlCompositor.ANCHOR_TOP_RIGHT
-                        "bl", "abajo-izquierda" -> GlCompositor.ANCHOR_BOTTOM_LEFT
-                        "br", "abajo-derecha" -> GlCompositor.ANCHOR_BOTTOM_RIGHT
-                        "center", "centro" -> GlCompositor.ANCHOR_CENTER
-                        else -> layerAnchor
-                    }
-                }
-                layerOpacity = number("opacity", layerOpacity).coerceIn(0.2f, 1f)
-                layerBorder = flag("border", layerBorder)
-                engine.setLayerMode(mode)
-                engine.setLayerScale(layerScale)
-                engine.setLayerAnchor(layerAnchor)
-                engine.setLayerOpacity(layerOpacity)
-                engine.setLayerBorder(layerBorder)
-                ok(",\"layer\":\"${mixerLayerLabel(mode)}\"")
-            }
-
-            "/audio" -> {
-                micGain = number("mic", micGain).coerceIn(0f, 4f)
-                ndiGain = number("ndi", ndiGain).coerceIn(0f, 4f)
-                micOpen = flag("micOpen", micOpen)
-                ndiOpen = flag("ndiOpen", ndiOpen)
-                engine.micGain = micGain
-                engine.ndiGain = ndiGain
-                engine.micOpen = micOpen
-                engine.ndiOpen = ndiOpen
-                ok(
-                    ",\"micGain\":$micGain,\"ndiGain\":$ndiGain" +
-                        ",\"micOpen\":$micOpen,\"ndiOpen\":$ndiOpen"
-                )
-            }
-
-            "/key" -> {
-                val mode = when (param("mode")?.lowercase()) {
-                    "off", "apagado", "0" -> GlCompositor.KEY_OFF
-                    "chroma", "croma", "1" -> GlCompositor.KEY_CHROMA
-                    "luma", "2" -> GlCompositor.KEY_LUMA
-                    null -> keyMode
-                    else -> return@command "{\"ok\":false,\"error\":\"mode debe ser off, chroma o luma\"}"
-                }
-                param("color")?.removePrefix("#")?.toLongOrNull(16)?.let { value ->
-                    keyColor = (value and 0xFFFFFF).toInt()
-                }
-                keySimilarity = number("similarity", keySimilarity).coerceIn(0.01f, 1f)
-                keySoftness = number("softness", keySoftness).coerceIn(0.001f, 1f)
-                keyMode = mode
-                val rgb = keyColorRgb(keyColor)
-                engine.setKey(mode, rgb[0], rgb[1], rgb[2], keySimilarity, keySoftness)
-                ok(",\"key\":\"${mixerKeyLabel(mode)}\"")
-            }
-
-            "/record" -> {
-                val action = param("action")?.lowercase() ?: if (recording) "stop" else "start"
-                when (action) {
-                    "start", "grabar", "on" -> startProgramRecording()
-                    "stop", "detener", "off" -> stopProgramRecording()
-                    else -> return@command "{\"ok\":false,\"error\":\"action debe ser start o stop\"}"
-                }
-                ok(
-                    ",\"recording\":$recording,\"recordSeconds\":$recordSeconds" +
-                        ",\"recordFile\":\"${recordFile.orEmpty()}\""
-                )
-            }
-
-            else -> "{\"ok\":false,\"error\":\"ruta desconocida\"}"
-        }
-    }
-
-    DisposableEffect(Unit) {
-        api.onCommand = { path, params ->
-            val latch = CountDownLatch(1)
-            var response = "{\"ok\":false,\"error\":\"el mezclador no respondió\"}"
-            apiHandler.post {
-                response = runCatching { apiCommand(path, params) }
-                    .getOrElse { "{\"ok\":false,\"error\":\"comando inválido\"}" }
-                latch.countDown()
-            }
-            latch.await(2, TimeUnit.SECONDS)
-            response
-        }
-        apiRunning = api.start()
-        if (apiRunning) {
-            val net = localNetwork(context)
-            val host = net.address.ifBlank { "0.0.0.0" }
-            apiAddress = "$host:${MixerApi.DEFAULT_PORT}"
-        }
-        onDispose {
-            api.stop()
-            apiRunning = false
-            apiAddress = ""
-        }
-    }
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        MixerStyle.BgTop,
-                        MixerStyle.Bg,
-                        Color(0xFF060A12)
-                    )
-                )
-            )
-    ) {
-        TopBar(
-            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
-            trailing = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (running) MixerStyle.Red else MixerStyle.Muted.copy(alpha = 0.6f)
-                            )
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (running) "AL AIRE" else "LISTO",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp,
-                        color = if (running) MixerStyle.Red else MixerStyle.Muted
-                    )
-                }
-            },
-            onMenu = onMenu
-        )
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            MixerPanel {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "PROGRAM",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.9.sp,
-                        color = MixerStyle.Text
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    MixerPill(
-                        if (running) "● LIVE" else "● LISTO",
-                        if (running) MixerStyle.Red else MixerStyle.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    MixerPill(
-                        "${outputWidth} × $outputHeight",
-                        MixerStyle.Cyan
-                    )
-                }
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            Brush.linearGradient(
-                                listOf(Color(0xFF1D334B), Color(0xFF111827))
-                            )
-                        )
-                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
-                ) {
-                    frame?.let { bitmap ->
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = "Programa del mezclador",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Fit
-                        )
-                    }
-                    if (frame == null) {
-                        Text(
-                            if (running) "Esperando cuadros" else "El programa se ve al arrancar",
-                            modifier = Modifier.align(Alignment.Center),
-                            fontSize = 11.sp,
-                            color = MixerStyle.Muted
-                        )
-                    }
-                    Row(
-                        Modifier.align(Alignment.BottomStart).padding(9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        MixerTally("A", program == GlCompositor.INPUT_A, cameraLive)
-                        MixerTally("B", program == GlCompositor.INPUT_B, ndiLive)
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${camera.fps} fps · NDI App (Mezcla)",
-                        fontSize = 10.sp,
-                        color = MixerStyle.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        if (running) "SALIDA NDI" else "SIN EMITIR",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp,
-                        color = if (running) MixerStyle.Green else MixerStyle.Muted
-                    )
-                }
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Entradas",
-                    if (cameraLive && ndiLive) "2 con señal"
-                    else "${(if (cameraLive) 1 else 0) + (if (ndiLive) 1 else 0)} con señal"
-                )
-                MixerInputRow(
-                    thumb = "CAM",
-                    title = "A · Cámara",
-                    detail = if (cameraLive) "NDI · con señal" else "Sin cuadros todavía",
-                    live = cameraLive,
-                    selected = program == GlCompositor.INPUT_A,
-                    action = if (program == GlCompositor.INPUT_A) "PGM" else "PVW",
-                    onClick = {
-                        if (transitionEnabled) {
-                            preview = GlCompositor.INPUT_A
-                        }
-                    }
-                )
-                MixerInputRow(
-                    thumb = "NDI",
-                    title = "B · Fuente NDI",
-                    detail = source?.name
-                        ?: if (sources.isEmpty()) "No hay fuentes en la red"
-                        else "${sources.size} fuentes disponibles",
-                    live = ndiLive,
-                    selected = program == GlCompositor.INPUT_B,
-                    action = if (program == GlCompositor.INPUT_B) "PGM" else "PVW",
-                    onClick = {
-                        if (transitionEnabled) {
-                            preview = GlCompositor.INPUT_B
-                        }
-                    }
-                )
-            if (sources.isEmpty()) {
-                Text(
-                    source?.name ?: "No hay fuentes NDI en la red",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NdiGlass.Muted
-                )
-            } else {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    sources.forEach { entry ->
-                        val selected = source?.url == entry.url
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (selected) MixerStyle.Cyan.copy(alpha = 0.16f)
-                                    else Color.White.copy(alpha = 0.06f)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (selected) MixerStyle.Cyan.copy(alpha = 0.7f)
-                                    else Color.White.copy(alpha = 0.14f),
-                                    RoundedCornerShape(50)
-                                )
-                                .clickable { source = if (selected) null else entry }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                entry.name,
-                                fontSize = 11.sp,
-                                color = if (selected) MixerStyle.Cyan else MixerStyle.Text,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-                Text(
-                    if (ndiLive) "Con señal" else "Sin cuadros de la red",
-                    fontSize = 10.sp,
-                    color = if (ndiLive) MixerStyle.Green else MixerStyle.Muted
-                )
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Transición",
-                    if (transitionEnabled) "PVW · ${if (preview == GlCompositor.INPUT_B) "B" else "A"}"
-                    else "capas activas"
-                )
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MixerButton(
-                        "PREVIEW A",
-                        active = preview == GlCompositor.INPUT_A,
-                        accent = MixerStyle.Cyan,
-                        enabled = transitionEnabled
-                    ) { preview = GlCompositor.INPUT_A }
-                    MixerButton(
-                        "PREVIEW B",
-                        active = preview == GlCompositor.INPUT_B,
-                        accent = MixerStyle.Cyan,
-                        enabled = transitionEnabled
-                    ) { preview = GlCompositor.INPUT_B }
-                }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp)
-                ) {
-                    MixerAction(
-                        "TAKE",
-                        listOf(MixerStyle.Cyan, MixerStyle.CyanDeep),
-                        modifier = Modifier.weight(1f),
-                        enabled = transitionEnabled
-                    ) {
-                        engine.fadeTo(preview, fadeMs)
-                        program = preview
-                    }
-                    Text("⇄", fontSize = 17.sp, color = MixerStyle.Muted)
-                    MixerAction(
-                        "CUT",
-                        listOf(MixerStyle.Amber, MixerStyle.AmberDeep),
-                        modifier = Modifier.weight(1f),
-                        enabled = transitionEnabled
-                    ) {
-                        engine.cutTo(preview)
-                        program = preview
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        "FADE",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                        color = MixerStyle.Muted
-                    )
-                    listOf(200, 500, 1000).forEach { value ->
-                        MixerButton(
-                            "${value} ms",
-                            active = fadeMs == value,
-                            accent = MixerStyle.Cyan,
-                            enabled = transitionEnabled
-                        ) { fadeMs = value }
-                    }
-                }
-                Text(
-                    when {
-                        layerMode == GlCompositor.LAYER_PIP ->
-                            "Capa B en PiP · ${layerAnchorLabel(layerAnchor)}"
-                        layerMode == GlCompositor.LAYER_OVERLAY ->
-                            "Capa B superpuesta · ${(layerOpacity * 100).roundToInt()} %"
-                        mix <= 0.01f -> "En el aire: A"
-                        mix >= 0.99f -> "En el aire: B"
-                        else -> "Mezclando: ${(100 - mix * 100).roundToInt()}% A · " +
-                            "${(mix * 100).roundToInt()}% B"
-                    },
-                    fontSize = 10.sp,
-                    color = MixerStyle.Muted
-                )
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Capas de video",
-                    if (layerMode == GlCompositor.LAYER_MIX) "MIX" else "B SOBRE A"
-                )
-            Text(
-                when (layerMode) {
-                    GlCompositor.LAYER_PIP ->
-                        "B en un recuadro sobre la cámara, con tamaño, esquina y marco."
-                    GlCompositor.LAYER_OVERLAY ->
-                        "B translúcida sobre la cámara, con tamaño y opacidad."
-                    else -> "Pasá a PiP u overlay para componer B encima de A."
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = NdiGlass.Muted
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MixerButton(
-                    "MIX",
-                    active = layerMode == GlCompositor.LAYER_MIX,
-                    enabled = running
-                ) { selectLayerMode(GlCompositor.LAYER_MIX) }
-                MixerButton(
-                    "PiP",
-                    active = layerMode == GlCompositor.LAYER_PIP,
-                    enabled = running
-                ) { selectLayerMode(GlCompositor.LAYER_PIP) }
-                MixerButton(
-                    "OVERLAY",
-                    active = layerMode == GlCompositor.LAYER_OVERLAY,
-                    enabled = running
-                ) { selectLayerMode(GlCompositor.LAYER_OVERLAY) }
-            }
-            if (layerMode != GlCompositor.LAYER_MIX) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Tamaño",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${(layerScale * 100).roundToInt()} % del ancho",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Text
-                    )
-                }
-                Slider(
-                    value = layerScale,
-                    onValueChange = { value ->
-                        if (layerMode == GlCompositor.LAYER_OVERLAY) overlayScale = value
-                        else pipScale = value
-                    },
-                    valueRange = if (layerMode == GlCompositor.LAYER_OVERLAY) 0.5f..1.1f
-                    else 0.15f..0.6f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = NdiGlass.BlueBright,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.22f)
-                    )
-                )
-                if (layerMode == GlCompositor.LAYER_PIP) {
-                    Text(
-                        "Posición",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        mixerAnchors.forEach { (label, anchor) ->
-                            MixerButton(
-                                label,
-                                active = layerAnchor == anchor,
-                                accent = NdiGlass.Blue,
-                                enabled = running
-                            ) { layerAnchor = anchor }
-                        }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Opacidad",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${(layerOpacity * 100).roundToInt()} %",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Text
-                    )
-                }
-                Slider(
-                    value = layerOpacity,
-                    onValueChange = { value -> layerOpacity = value },
-                    valueRange = 0.2f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = NdiGlass.BlueBright,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.22f)
-                    )
-                )
-                if (layerMode == GlCompositor.LAYER_PIP) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Marco", fontSize = 11.sp, color = MixerStyle.Soft)
-                            Text(
-                                "Borde claro alrededor del recuadro",
-                                fontSize = 9.sp,
-                                color = MixerStyle.Muted
-                            )
-                        }
-                        MixerToggle(layerBorder, running) { layerBorder = !layerBorder }
-                    }
-                }
-            }
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Keyer · entrada B",
-                    when (keyMode) {
-                        GlCompositor.KEY_CHROMA -> "CHROMA"
-                        GlCompositor.KEY_LUMA -> "LUMA"
-                        else -> "OFF"
-                    }
-                )
-            Text(
-                when (keyMode) {
-                    GlCompositor.KEY_CHROMA ->
-                        "B pierde el color de fondo y deja ver la cámara por transparencia."
-                    GlCompositor.KEY_LUMA ->
-                        "B pierde los píxeles del brillo elegido (negro para fondos oscuros)."
-                    else -> "Sin keyer: B entra completa, también en PiP y overlay."
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = NdiGlass.Muted
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MixerButton(
-                    "APAGADO",
-                    active = keyMode == GlCompositor.KEY_OFF,
-                    enabled = running
-                ) { keyMode = GlCompositor.KEY_OFF }
-                                    MixerButton(
-                        "CHROMA",
-                        active = keyMode == GlCompositor.KEY_CHROMA,
-                        accent = MixerStyle.Green,
-                        enabled = running
-                    ) { keyMode = GlCompositor.KEY_CHROMA }
-                    MixerButton(
-                        "LUMA",
-                        active = keyMode == GlCompositor.KEY_LUMA,
-                        accent = Color(0xFFB0B7C3),
-                        enabled = running
-                    ) { keyMode = GlCompositor.KEY_LUMA }
-            }
-            if (keyMode != GlCompositor.KEY_OFF) {
-                if (keyMode == GlCompositor.KEY_CHROMA) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        mixerKeyColors.forEach { (label, value) ->
-                            MixerButton(
-                                label,
-                                active = keyColor == value,
-                                accent = MixerStyle.Green,
-                                enabled = running
-                            ) { keyColor = value }
-                        }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Similitud",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${(keySimilarity * 100).roundToInt()} %",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Text
-                    )
-                }
-                Slider(
-                    value = keySimilarity,
-                    onValueChange = { value -> keySimilarity = value },
-                    valueRange = 0.03f..0.6f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = NdiGlass.BlueBright,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.22f)
-                    )
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Suavizado",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${(keySoftness * 100).roundToInt()} %",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Text
-                    )
-                }
-                Slider(
-                    value = keySoftness,
-                    onValueChange = { value -> keySoftness = value },
-                    valueRange = 0.01f..0.4f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = NdiGlass.BlueBright,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.22f)
-                    )
-                )
-            }
-
-            }
-
-            MixerPanel {
-                MixerSectionHead("Audio", "A + B · MASTER")
-            AudioStrip(
-                title = "A · Micrófono",
-                detail = when {
-                    micInput.isNotEmpty() -> "Entrada: $micInput"
-                    running -> "Abriendo el micrófono…"
-                    else -> "Se abre con la mezcla"
-                },
-                left = audioLevels.micLeft,
-                right = audioLevels.micRight,
-                gain = micGain,
-                open = micOpen,
-                enabled = running,
-                onGain = {
-                    micGain = nextAudioMixGain(micGain)
-                    engine.micGain = micGain
-                },
-                onToggle = {
-                    micOpen = !micOpen
-                    engine.micOpen = micOpen
-                }
-            )
-            AudioStrip(
-                title = "B · NDI",
-                detail = if (ndiLive) "Audio de la fuente" else "Sin audio de la red",
-                left = audioLevels.ndiLeft,
-                right = audioLevels.ndiRight,
-                gain = ndiGain,
-                open = ndiOpen,
-                enabled = running,
-                onGain = {
-                    ndiGain = nextAudioMixGain(ndiGain)
-                    engine.ndiGain = ndiGain
-                },
-                onToggle = {
-                    ndiOpen = !ndiOpen
-                    engine.ndiOpen = ndiOpen
-                }
-            )
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "PGM · salida NDI",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = NdiGlass.Text
-                    )
-                    Text(
-                        "Suma de A y B con sus ganancias",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NdiGlass.Muted
-                    )
-                }
-                LevelMeter(audioLevels.masterLeft, audioLevels.masterRight)
-            }
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Grabación",
-                    if (recording) "REC" else "PGM · MP4"
-                )
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Programa completo",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MixerStyle.Text
-                        )
-                        Text(
-                            when {
-                                recording ->
-                                    "Grabando ${recordSeconds / 60}:" +
-                                        "${(recordSeconds % 60).toString().padStart(2, '0')} · " +
-                                        (engine.recordingPath?.substringAfterLast('/') ?: "MP4")
-                                recordFile != null ->
-                                    "Guardado en ${recordFile?.substringAfter("Grabaciones/")}"
-                                else -> "MP4 con el cuadro compuesto y la mezcla de audio"
-                            },
-                            fontSize = 10.sp,
-                            color = if (recording) MixerStyle.Red else MixerStyle.Muted
-                        )
-                    }
-                    MixerButton(
-                        if (recording) "DETENER" else "GRABAR",
-                        active = recording,
-                        accent = MixerStyle.Red,
-                        enabled = running
-                    ) { if (recording) stopProgramRecording() else startProgramRecording() }
-                }
-            }
-
-            MixerPanel {
-                MixerSectionHead(
-                    "Realización",
-                    if (running) "PROGRAMA AL AIRE" else "EN PAUSA"
-                )
-                Text(
-                    status,
-                    fontSize = 10.sp,
-                    color = MixerStyle.Muted
-                )
-                MixerAction(
-                    when {
-                        running -> "CORTAR LA MEZCLA"
-                        starting -> "ARRANCANDO…"
-                        else -> "ARRANCAR LA MEZCLA"
-                    },
-                    if (running) {
-                        listOf(MixerStyle.Amber, MixerStyle.AmberDeep)
-                    } else {
-                        listOf(MixerStyle.Cyan, MixerStyle.CyanDeep)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !starting
-                ) { if (!starting) toggleMix() }
-            }
-
-            MixerPanel {
-                MixerSectionHead("API HTTP", "LAN · ${MixerApi.DEFAULT_PORT}")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (apiRunning) MixerStyle.Green
-                                else MixerStyle.Amber
-                            )
-                    )
-                    Spacer(Modifier.width(7.dp))
-                    Text(
-                        if (apiRunning) "http://$apiAddress" else
-                            "No se pudo abrir el puerto ${MixerApi.DEFAULT_PORT}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (apiRunning) MixerStyle.Green else MixerStyle.Amber
-                    )
-                }
-                Text(
-                    "/status · /cut?input=b · /fade?input=b&ms=500 · " +
-                        "/layer?mode=pip&scale=0.34&anchor=br · " +
-                        "/audio?mic=1&ndi=1&micOpen=1 · " +
-                        "/key?mode=chroma&color=00B140 · /record?action=start",
-                    fontSize = 9.sp,
-                    color = MixerStyle.Muted.copy(alpha = 0.9f)
-                )
-            }
-            Spacer(Modifier.height(24.dp))
-        }
-    }
-}
-
-/**
- * Paleta del mezclador: la de los mockups de control de realización (vidrio
- * oscuro, cian de acción, verde al aire y ámbar de corte).
- */
-private object MixerStyle {
-    val Bg = Color(0xFF080D18)
-    val BgTop = Color(0xFF0B1526)
-    val Glass = Color(0x9E162034)
-    val Line = Color(0x1FFFFFFF)
-    val Muted = Color(0xFF91A0B8)
-    val Text = Color(0xFFF3F7FF)
-    val Soft = Color(0xFFC8D4E8)
-    val Cyan = Color(0xFF55D8EF)
-    val CyanDeep = Color(0xFF63B8EF)
-    val Green = Color(0xFF54E0A1)
-    val Red = Color(0xFFFF647C)
-    val Amber = Color(0xFFFFC56B)
-    val AmberDeep = Color(0xFFFF9C69)
-    val Ink = Color(0xFF07131C)
-}
-
-/** Tarjeta de vidrio del mezclador. */
-@Composable
-private fun MixerPanel(
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    Column(
-        modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(MixerStyle.Glass)
-            .border(1.dp, MixerStyle.Line, RoundedCornerShape(18.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
-        content = content
-    )
-}
-
-/** Encabezado de sección: mayúsculas espaciadas a la izquierda, dato a la derecha. */
-@Composable
-private fun MixerSectionHead(title: String, detail: String? = null) {
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            title.uppercase(),
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.9.sp,
-            color = MixerStyle.Soft
-        )
-        Spacer(Modifier.weight(1f))
-        if (detail != null) {
-            Text(detail, fontSize = 10.sp, color = MixerStyle.Muted, maxLines = 1)
-        }
-    }
-}
-
-/** Píldora de estado (PVW, LIVE, NDI…). */
-@Composable
-private fun MixerPill(text: String, color: Color = MixerStyle.Muted) {
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = 0.12f))
-            .border(1.dp, color.copy(alpha = 0.38f), RoundedCornerShape(50))
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-    ) {
-        Text(
-            text,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.6.sp,
-            color = color,
-            maxLines = 1
-        )
-    }
-}
-
-/** Botón de acción grande con degradado, como TAKE y CUT del mockup. */
-@Composable
-private fun MixerAction(
-    text: String,
-    colors: List<Color>,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier
-            .height(50.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Brush.linearGradient(colors))
-            .clickable(enabled = enabled) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.ExtraBold,
-            letterSpacing = 0.7.sp,
-            color = if (enabled) MixerStyle.Ink else MixerStyle.Ink.copy(alpha = 0.45f)
-        )
-    }
-}
-
-/** Fila de entrada, con miniatura, estado y acción (PGM/PVW). */
-@Composable
-private fun MixerInputRow(
-    thumb: String,
-    title: String,
-    detail: String,
-    live: Boolean,
-    selected: Boolean,
-    action: String,
-    onClick: () -> Unit
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(
-                if (selected) MixerStyle.Cyan.copy(alpha = 0.08f)
-                else Color.White.copy(alpha = 0.03f)
-            )
-            .border(
-                1.dp,
-                if (selected) MixerStyle.Cyan.copy(alpha = 0.33f)
-                else Color.White.copy(alpha = 0.07f),
-                RoundedCornerShape(12.dp)
-            )
-            .padding(9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Box(
-            Modifier
-                .size(width = 52.dp, height = 35.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(
-                    Brush.linearGradient(
-                        listOf(Color(0xFF283C59), Color(0xFF172438))
-                    )
-                )
-                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                thumb,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                color = Color(0xFF9FB5D1)
-            )
-        }
-        Column(Modifier.weight(1f)) {
-            Text(
-                title,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MixerStyle.Text,
-                maxLines = 1
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (live) MixerStyle.Green
-                            else MixerStyle.Muted.copy(alpha = 0.5f)
-                        )
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    detail,
-                    fontSize = 9.sp,
-                    color = MixerStyle.Muted,
-                    maxLines = 1
-                )
-            }
-        }
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(50))
-                .background(
-                    if (selected) MixerStyle.Red.copy(alpha = 0.16f)
-                    else Color.White.copy(alpha = 0.07f)
-                )
-                .border(
-                    1.dp,
-                    if (selected) MixerStyle.Red.copy(alpha = 0.5f)
-                    else Color.White.copy(alpha = 0.15f),
-                    RoundedCornerShape(50)
-                )
-                .clickable { onClick() }
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-        ) {
-            Text(
-                action,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                color = if (selected) MixerStyle.Red else MixerStyle.Text
-            )
-        }
-    }
-}
-
-/** Interruptor redondeado de las capas y el mute. */
-@Composable
-private fun MixerToggle(
-    checked: Boolean,
-    enabled: Boolean = true,
-    onChange: () -> Unit
-) {
-    Row(
-        Modifier
-            .width(42.dp)
-            .height(24.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(
-                if (checked) MixerStyle.Green.copy(alpha = 0.22f)
-                else Color.White.copy(alpha = 0.08f)
-            )
-            .border(
-                1.dp,
-                if (checked) MixerStyle.Green.copy(alpha = 0.55f)
-                else Color.White.copy(alpha = 0.16f),
-                RoundedCornerShape(20.dp)
-            )
-            .clickable(enabled = enabled) { onChange() }
-            .padding(3.dp),
-        horizontalArrangement = if (checked) Arrangement.End else Arrangement.Start,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(16.dp)
-                .clip(CircleShape)
-                .background(if (checked) MixerStyle.Green else MixerStyle.Muted)
-        )
-    }
-}
-
-/** Colores de fondo habituales para el keyer de croma. */
-private val mixerKeyColors = listOf(
-    "Verde" to 0x00B140,
-    "Azul" to 0x0047BB,
-    "Magenta" to 0xFF00FF,
-)
-
-private fun keyColorRgb(value: Int): FloatArray = floatArrayOf(
-    ((value shr 16) and 0xFF) / 255f,
-    ((value shr 8) and 0xFF) / 255f,
-    (value and 0xFF) / 255f
-)
-
-private fun mixerLayerLabel(mode: Int): String = when (mode) {
-    GlCompositor.LAYER_PIP -> "pip"
-    GlCompositor.LAYER_OVERLAY -> "overlay"
-    else -> "mix"
-}
-
-private fun mixerKeyLabel(mode: Int): String = when (mode) {
-    GlCompositor.KEY_CHROMA -> "chroma"
-    GlCompositor.KEY_LUMA -> "luma"
-    else -> "off"
-}
-
-/** Esquinas y centro donde se puede anclar la capa B. */
-private val mixerAnchors = listOf(
-    "↖" to GlCompositor.ANCHOR_TOP_LEFT,
-    "↗" to GlCompositor.ANCHOR_TOP_RIGHT,
-    "↙" to GlCompositor.ANCHOR_BOTTOM_LEFT,
-    "↘" to GlCompositor.ANCHOR_BOTTOM_RIGHT,
-    "Centro" to GlCompositor.ANCHOR_CENTER,
-)
-
-private fun layerAnchorLabel(anchor: Int): String = when (anchor) {
-    GlCompositor.ANCHOR_TOP_LEFT -> "arriba izquierda"
-    GlCompositor.ANCHOR_TOP_RIGHT -> "arriba derecha"
-    GlCompositor.ANCHOR_BOTTOM_LEFT -> "abajo izquierda"
-    GlCompositor.ANCHOR_BOTTOM_RIGHT -> "abajo derecha"
-    else -> "centro"
-}
-
-/** Ganancia de audio por pasos: 50 %, 100 %, 150 % y 200 %. */
-private val audioMixGains = listOf(0.5f, 1f, 1.5f, 2f)
-
-private fun nextAudioMixGain(current: Float): Float {
-    val index = audioMixGains.indexOfFirst { abs(it - current) < 0.01f }
-    return audioMixGains[(index + 1).mod(audioMixGains.size)]
-}
-
-/** Canal de audio del mezclador: nivel, ganancia y mute. */
-@Composable
-private fun AudioStrip(
-    title: String,
-    detail: String,
-    left: Float,
-    right: Float,
-    gain: Float,
-    open: Boolean,
-    enabled: Boolean,
-    onGain: () -> Unit,
-    onToggle: () -> Unit
-) {
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                title,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MixerStyle.Text
-            )
-            Text(
-                if (open) detail else "Silenciado en el programa",
-                fontSize = 9.sp,
-                color = if (open) MixerStyle.Muted else MixerStyle.Amber
-            )
-        }
-        LevelMeter(left, right)
-        MixerButton(
-            "${(gain * 100).roundToInt()}%",
-            accent = MixerStyle.Cyan,
-            enabled = enabled && open,
-            onClick = onGain
-        )
-        MixerButton(
-            if (open) "MUTE" else "MUDO",
-            active = !open,
-            accent = MixerStyle.Red,
-            enabled = enabled,
-            onClick = onToggle
-        )
-    }
-}
-
-/** Tally de entrada: rojo en el aire, verde con señal, gris sin cuadros. */
-@Composable
-private fun MixerTally(label: String, program: Boolean, live: Boolean) {
-    val color = when {
-        program -> MixerStyle.Red
-        live -> MixerStyle.Green
-        else -> MixerStyle.Muted.copy(alpha = 0.5f)
-    }
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(50))
-            .background(Color(0xFF070D18).copy(alpha = 0.78f))
-            .border(1.dp, color.copy(alpha = 0.8f), RoundedCornerShape(50))
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
-        Spacer(Modifier.width(6.dp))
-        Text(
-            if (program) "$label · PGM" else label,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
-    }
-}
-
-/** Botón compacto de transición y de elección de vista previa. */
-@Composable
-private fun MixerButton(
-    text: String,
-    active: Boolean = false,
-    accent: Color = MixerStyle.Cyan,
-    enabled: Boolean = true,
-    onClick: () -> Unit
-) {
-    Box(
-        Modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(
-                if (active) {
-                    Brush.linearGradient(
-                        listOf(accent, accent.copy(alpha = 0.78f))
-                    )
-                } else {
-                    Brush.linearGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.09f),
-                            Color.White.copy(alpha = 0.05f)
-                        )
-                    )
-                }
-            )
-            .border(
-                1.dp,
-                if (active) accent.copy(alpha = 0.85f)
-                else Color.White.copy(alpha = 0.16f),
-                RoundedCornerShape(11.dp)
-            )
-            .clickable(enabled = enabled) { onClick() }
-            .padding(horizontal = 13.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.4.sp,
-            color = when {
-                !enabled -> MixerStyle.Muted
-                active -> MixerStyle.Ink
-                else -> MixerStyle.Text
-            }
-        )
-    }
-}
-
 // -------------------------------------------------------------- multimedia --
 
 /** Tipo de archivo por MIME y, si el proveedor no lo informa, por la extensión. */
@@ -5712,7 +4281,7 @@ private fun AudioTab(onMenu: () -> Unit) {
                 status = "Este dispositivo no permite capturar audio del sistema"
             }
         } else if (target == 0) {
-            running = source.startMicrophone("NDI App Audio")
+            running = source.startMicrophone("NDI For Android Audio")
             if (!running) status = "No se pudo iniciar la fuente de audio"
         }
     }
@@ -5829,7 +4398,7 @@ private fun AudioTab(onMenu: () -> Unit) {
                                     status = "Concede el micrófono para enviar audio"
                                     audioPermission.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
-                                    val name = "NDI App Audio"
+                                    val name = "NDI For Android Audio"
                                     running = if (mode == 0) {
                                         source.startMicrophone(name)
                                     } else {
@@ -5944,7 +4513,7 @@ private fun MediaTab(onMenu: () -> Unit) {
             bindPlayer()
             sending = player.start(
                 playlist,
-                "NDI App Multimedia",
+                "NDI For Android Multimedia",
                 if (current >= 0) current else 0
             )
             player.setExtraRotation(rotation)
@@ -5984,7 +4553,7 @@ private fun MediaTab(onMenu: () -> Unit) {
         playlist = playlist + added
         bindPlayer()
         val from = if (current >= 0) current else 0
-        sending = player.start(playlist, "NDI App Multimedia", from)
+        sending = player.start(playlist, "NDI For Android Multimedia", from)
         player.setExtraRotation(rotation)
         status = if (sending) {
             "Reproduciendo «${added.first().name}»"
@@ -6183,7 +4752,7 @@ private fun MediaTab(onMenu: () -> Unit) {
                                             bindPlayer()
                                             sending = player.start(
                                                 playlist,
-                                                "NDI App Multimedia",
+                                                "NDI For Android Multimedia",
                                                 index
                                             )
                                             player.setExtraRotation(rotation)
@@ -6270,32 +4839,163 @@ private fun MediaTab(onMenu: () -> Unit) {
     }
 }
 
-// -------------------------------------------------------------------- SRT ---
+// -------------------------------------------------------- descubrimiento ---
 
-/** Configuración de la salida SRT, en su propia pestaña del menú. */
+/**
+ * Descubrimiento global: las IPs extra o el servidor NDI Discovery son los
+ * mismos para toda la app, así que se configuran una sola vez acá y valen para
+ * Monitor, Router y cualquier otra herramienta que busque fuentes NDI.
+ */
 @Composable
-private fun SrtTab(
-    onMenu: () -> Unit,
-    srtUrl: String,
-    onSrtUrl: (String) -> Unit,
-    srtHeight: Int,
-    srtBitrate: Int,
-    onSrtVideo: (Int, Int) -> Unit
-) {
+private fun DiscoveryTab(onMenu: () -> Unit) {
     val context = LocalContext.current
-    val net = remember { localNetwork(context) }
+    val prefs = remember { context.getSharedPreferences("ndi_monitor", Context.MODE_PRIVATE) }
+    var extraIps by remember { mutableStateOf(prefs.getString("extra_ips", "").orEmpty()) }
+    var extraIpsDraft by remember { mutableStateOf(extraIps) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+
+    LaunchedEffect(Unit) {
+        // Esta pestaña puede ser la primera que se abre: el buscador arranca acá.
+        NdiDiscovery.start()
+        while (true) {
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
+            MulticastLock.ensure(context)
+            net = withContext(Dispatchers.IO) { localNetwork(context) }
+            delay(1200)
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         TopBar(
             modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
             trailing = {
                 Text(
-                    "SRT",
+                    "Descubrimiento",
                     style = MaterialTheme.typography.labelLarge,
                     color = NdiGlass.Muted
                 )
             },
             onMenu = onMenu
         )
+
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            GlassPanel {
+                Text(
+                    "Descubrimiento NDI",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    "Además de mDNS, NDI consulta por unicast esas IPs: sirve para " +
+                        "equipos de otra subred, de otra placa de red o un servidor " +
+                        "Discovery. La misma configuración se usa en Monitor, Router y " +
+                        "el resto de las herramientas NDI.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (extraIpsDraft.isEmpty()) {
+                            Text(
+                                "IPs extra o Discovery: 192.168.0.20, 10.0.0.5",
+                                fontSize = 11.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = extraIpsDraft,
+                            onValueChange = { extraIpsDraft = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = NdiGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                NdiGlass.BlueBright
+                            )
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassChip("Aplicar", false, extraIpsDraft != extraIps) {
+                        extraIps = extraIpsDraft
+                        prefs.edit().putString("extra_ips", extraIps).apply()
+                        NdiDiscovery.configure(extraIps)
+                    }
+                }
+                Text(
+                    "Separá las direcciones con comas. Dejá el campo vacío para usar " +
+                        "solo el descubrimiento mDNS de la red local.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Red local y multicast") {
+                Text(
+                    net.label + " · multicast " +
+                        if (net.multicast) "activo" else "apagado",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = NdiGlass.Text
+                )
+                Text(
+                    "NDI sale por la placa local del teléfono —Wi-Fi, Ethernet por USB-C " +
+                        "o tethering USB— y no por los datos móviles. Si las fuentes no " +
+                        "aparecen, revisá que estén en la misma red y que el router no " +
+                        "aísle a los clientes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NdiGlass.Muted
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------- ajustes de la emisión --
+
+/** Configuración de la transmisión: nombre de la fuente, calidad, encuadre y audio. */
+@Composable
+private fun NdiSettingsTab(
+    camera: CameraUi,
+    lifecycleOwner: LifecycleOwner,
+    onMenu: () -> Unit
+) {
+    var draft by remember(camera.ndiName) { mutableStateOf(camera.ndiName) }
+    val fpsNow = camera.measuredFps.roundToInt()
+    val receptors = if (camera.connections == 1) "receptor" else "receptores"
+    val statusLine = when {
+        camera.running && fpsNow > 0 ->
+            "Al aire · $fpsNow fps · ${camera.connections} $receptors"
+        camera.running -> "Al aire · ${camera.connections} $receptors"
+        camera.previewing -> "Vista previa encendida, sin emitir"
+        else -> "Fuente detenida"
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Ajustes NDI",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+
         Column(
             Modifier
                 .weight(1f)
@@ -6304,88 +5004,606 @@ private fun SrtTab(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            GlassPanel {
-                OutboundPanel(srtUrl = srtUrl, onSrtUrl = onSrtUrl)
+            GlassPanel(title = "Fuente NDI") {
                 Text(
-                    net.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NdiGlass.Text
-                )
-                Text(
-                    "El botón naranja del visor de la cámara arranca y corta la salida. " +
-                        "El estado del socket y los MB enviados se muestran sobre el visor.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = NdiGlass.Muted
-                )
-            }
-            GlassPanel {
-                Text(
-                    "Calidad del envío",
+                    camera.ndiName,
                     style = MaterialTheme.typography.titleMedium,
                     color = NdiGlass.Text
                 )
                 Text(
-                    "Resolución y tasa de bits del H.264 que sale por SRT. Se aplican al " +
-                        "instante, también con la emisión en marcha. Solo afectan a SRT: NDI " +
-                        "sale con la resolución del visor.",
+                    statusLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (camera.running) NdiGlass.BlueBright else NdiGlass.Muted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                "Nombre de la fuente",
+                                fontSize = 11.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = NdiGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                NdiGlass.BlueBright
+                            )
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassChip(
+                        label = "Aplicar",
+                        active = false,
+                        enabled = cleanNdiName(draft) != camera.ndiName
+                    ) {
+                        camera.setNdiName(draft, lifecycleOwner)
+                        draft = camera.ndiName
+                    }
+                }
+                Text(
+                    "Es el nombre con el que vMix, OBS, TriCaster y el resto de receptores " +
+                        "NDI ven esta cámara. Si la fuente está al aire, la emisión se " +
+                        "reinicia unos segundos al aplicarlo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Calidad de vídeo") {
+                Text(
+                    "${camera.height}p · ${camera.fps} fps",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text
+                )
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    cameraQualityPresets.forEach { preset ->
+                        GlassChip(
+                            label = "${preset.first}p${preset.second}",
+                            active = camera.height == preset.first && camera.fps == preset.second
+                        ) { camera.setQuality(preset.first, preset.second, lifecycleOwner) }
+                    }
+                }
+                Text(
+                    "Resolución y fps van juntos: la fuente NDI se anuncia como una sola " +
+                        "salida. 2160p30 pide un sensor de 8 MP o más; si el teléfono no la " +
+                        "admite, elige 1080p.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Encuadre") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip(label = "16:9", active = !camera.fullSensor) {
+                        camera.setFrame(false, lifecycleOwner)
+                    }
+                    GlassChip(label = "4:3 sensor completo", active = camera.fullSensor) {
+                        camera.setFrame(true, lifecycleOwner)
+                    }
+                }
+                Text(
+                    "16:9 recorta el sensor al formato de vídeo; 4:3 usa el sensor completo " +
+                        "y muestra más plano arriba y abajo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Audio") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip(
+                        label = "Micrófono",
+                        active = camera.audioSource == AudioSource.MICROPHONE && !camera.muted
+                    ) { camera.setAudioSource(AudioSource.MICROPHONE, lifecycleOwner) }
+                    GlassChip(
+                        label = "Sistema",
+                        active = camera.audioSource == AudioSource.SYSTEM
+                    ) { camera.setAudioSource(AudioSource.SYSTEM, lifecycleOwner) }
+                    GlassChip(
+                        label = "Mic + Sistema",
+                        active = camera.audioSource == AudioSource.MIXED
+                    ) { camera.setAudioSource(AudioSource.MIXED, lifecycleOwner) }
+                }
+                Text(
+                    "Ganancia del micrófono",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    audioGainSteps.forEach { step ->
+                        GlassChip(
+                            label = if (step.roundToInt() == 1) "1×" else "${step.roundToInt()}×",
+                            active = abs(camera.audioGain - step) < 0.01f,
+                            enabled = camera.withAudio
+                        ) {
+                            camera.audioGain = step
+                            camera.session.setAudioGain(step)
+                            camera.saveTransmissionSettings()
+                        }
+                    }
+                }
+                Text(
+                    "La ganancia se aplica antes de NDI: sube el nivel del micrófono sin " +
+                        "tocar el del sistema, así que el receptor recibe la señal ya amplificada.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- router --
+
+/** Estado visible de una salida del router. */
+private data class RouteInfo(
+    val running: Boolean = false,
+    val source: String = "",
+    val fps: Float = 0f,
+    val mbps: Float = 0f,
+    val size: String = "",
+    val connections: Int = 0
+)
+
+private fun defaultRouteName(index: Int): String = "NDI For Android Router ${index + 1}"
+
+/** Salidas guardadas: "nombre<TAB>nombre completo<TAB>url" por línea. */
+private fun readRouterRoutes(
+    prefs: android.content.SharedPreferences
+): List<Triple<String, String, String>> {
+    val lines = prefs.getString("routes", "").orEmpty()
+        .split('\n')
+        .filter { it.isNotBlank() }
+    if (lines.isEmpty()) return List(3) { Triple(defaultRouteName(it), "", "") }
+    return lines.mapIndexed { index, line ->
+        val parts = line.split('\t')
+        Triple(
+            parts.firstOrNull().orEmpty().ifBlank { defaultRouteName(index) },
+            parts.getOrElse(1) { "" },
+            parts.getOrElse(2) { "" }
+        )
+    }
+}
+
+private fun saveRouterRoutes(
+    prefs: android.content.SharedPreferences,
+    names: List<String>,
+    chosen: List<NdiSource?>
+) {
+    val text = names.indices.joinToString("\n") { index ->
+        val source = chosen[index]
+        "${names[index]}\t${source?.fullName.orEmpty()}\t${source?.url.orEmpty()}"
+    }
+    prefs.edit().putString("routes", text).apply()
+}
+
+/** Alto al que se pide la vista previa del router: calidad reducida a propósito. */
+private const val ROUTER_PREVIEW_HEIGHT = 360
+
+/**
+ * Router NDI: toma fuentes de la red y las vuelve a anunciar con nombre propio.
+ *
+ * Es el router del escritorio llevado al teléfono: cada salida tiene un nombre
+ * NDI visible para toda la red y reemite la fuente que se le asigne. La fuente
+ * se puede cambiar en caliente sin tocar el nombre, así que un receptor (vMix,
+ * OBS) que ya apunta a esa salida sigue conectado cuando cambia la entrada.
+ */
+@Composable
+private fun RouterTab(onMenu: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("ndi_router", Context.MODE_PRIVATE) }
+    val saved = remember { readRouterRoutes(prefs) }
+    val routes = remember { List(saved.size) { NdiRoute(scope) } }
+    val names = remember { mutableStateListOf(*saved.map { it.first }.toTypedArray()) }
+    val chosen = remember {
+        mutableStateListOf<NdiSource?>(
+            *saved.map { entry ->
+                if (entry.third.isBlank()) null
+                else NdiSource(entry.second.ifBlank { entry.third }, entry.second, entry.third)
+            }.toTypedArray()
+        )
+    }
+    val infos = remember {
+        mutableStateListOf(*List(saved.size) { RouteInfo() }.toTypedArray())
+    }
+    var sources by remember { mutableStateOf(emptyList<NdiSource>()) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+    var active by remember { mutableIntStateOf(0) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    // Ventana de vista previa del router: muestra la fuente asignada a la
+    // salida elegida, como el preview de NDI Router.
+    val previewer = remember { NdiReceiverController() }
+    var previewFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var previewSeq by remember { mutableIntStateOf(0) }
+    var previewStats by remember { mutableStateOf(StreamStats()) }
+    val previewSource = chosen.getOrNull(active)
+
+    val startRoute: (Int, NdiSource, String) -> Unit = { index, source, rawName ->
+        val name = rawName.trim().ifBlank { defaultRouteName(index) }
+        names[index] = name
+        chosen[index] = source
+        val route = routes[index]
+        route.onStats = { fps, mbps, width, height ->
+            infos[index] = infos[index].copy(
+                fps = fps,
+                mbps = mbps,
+                size = if (width > 0) "${width}×${height}" else "",
+                connections = route.connections()
+            )
+        }
+        val running = route.start(name, source)
+        infos[index] = RouteInfo(
+            running = running,
+            source = source.name,
+            size = infos[index].size
+        )
+        if (!running) notice = "NDI no pudo crear la salida «$name»"
+        saveRouterRoutes(prefs, names, chosen)
+    }
+
+    val stopRoute: (Int) -> Unit = { index ->
+        routes[index].onStats = null
+        routes[index].stop()
+        infos[index] = RouteInfo(source = infos[index].source)
+    }
+
+    val assign: (NdiSource) -> Unit = { source ->
+        val index = active
+        chosen[index] = source
+        if (infos[index].running) {
+            startRoute(index, source, names[index])
+        } else {
+            infos[index] = infos[index].copy(source = source.name)
+            saveRouterRoutes(prefs, names, chosen)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { routes.forEach { it.stop() } }
+    }
+    // La ventana sigue a la salida elegida: si cambia su fuente, se reabre.
+    LaunchedEffect(active, previewSource?.fullName, previewSource?.url) {
+        previewer.stop()
+        previewFrame = null
+        previewStats = StreamStats()
+        val source = previewSource ?: return@LaunchedEffect
+        previewer.start(
+            scope = scope,
+            source = source,
+            audioEnabled = { false },
+            // Calidad reducida: el flujo proxy de NDI (no solo el reescalado local)
+            // y un alto de 360 p, como la vista previa de NDI Router.
+            lowBandwidth = true,
+            maxHeight = { ROUTER_PREVIEW_HEIGHT },
+            onFrame = { bitmap ->
+                previewFrame = bitmap
+                previewSeq++
+            },
+            onStats = { previewStats = it }
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { previewer.stop() }
+    }
+
+    LaunchedEffect(Unit) {
+        // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
+        NdiDiscovery.start()
+        // Las salidas que ya tenían fuente vuelven al aire solas al abrir la app.
+        names.indices.forEach { index ->
+            val source = chosen[index]
+            if (source != null && !infos[index].running) startRoute(index, source, names[index])
+        }
+        while (true) {
+            withContext(Dispatchers.IO) { ensureLocalBinding(context) }
+            sources = NdiDiscovery.sources()
+            MulticastLock.ensure(context)
+            net = withContext(Dispatchers.IO) { localNetwork(context) }
+            delay(800)
+        }
+    }
+
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(4500)
+            notice = null
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+            trailing = {
+                Text(
+                    "Router",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = NdiGlass.Muted
+                )
+            },
+            onMenu = onMenu
+        )
+        // Ventana de vista previa fija: no se mueve al recorrer el router.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .padding(top = 8.dp, bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Vista previa",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NdiGlass.Text,
+                    modifier = Modifier.weight(1f)
+                )
+                routes.indices.forEach { index ->
+                    Spacer(Modifier.width(6.dp))
+                    GlassChip(
+                        "Salida ${index + 1}",
+                        active == index,
+                        accent = if (infos[index].running) ToolGreen else null
+                    ) { active = index }
+                }
+            }
+            Text(
+                "Calidad reducida (proxy NDI) · sigue a la salida elegida",
+                style = MaterialTheme.typography.labelSmall,
+                color = NdiGlass.Muted
+            )
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 232.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+                    val bitmap = previewFrame
+                    val tick = previewSeq
+                    if (bitmap != null) {
+                        AndroidView(
+                            factory = { ctx -> NdiVideoView(ctx) },
+                            update = { view -> if (tick >= 0) view.setFrame(bitmap) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(
+                            Modifier.align(Alignment.Center).padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("Sin señal", color = Color(0xFF6B7785))
+                            Text(
+                                if (previewSource == null) {
+                                    "Tocá «Asignar» en una fuente para ponerla en la " +
+                                        "salida ${active + 1}"
+                                } else {
+                                    "Conectando con ${previewSource.name}…"
+                                },
+                                fontSize = 10.sp,
+                                color = NdiGlass.Muted
+                            )
+                        }
+                    }
+                    StatusPill(
+                        running = infos[active].running,
+                        text = names[active].ifBlank { defaultRouteName(active) } +
+                            if (infos[active].running) " · al aire" else " · en espera",
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                    )
+                    Text(
+                        "Salida ${active + 1} · " +
+                            (previewSource?.name ?: "sin fuente") +
+                            if (previewStats.width > 0) {
+                                " · ${previewStats.width}×${previewStats.height} · " +
+                                    "${String.format("%.1f", previewStats.fps)} fps · reducida"
+                            } else {
+                                ""
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x99000000))
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            GlassPanel(title = "Salidas") {
+                Text(
+                    "Cada salida se anuncia en la red con su propio nombre NDI y reemite " +
+                        "la fuente asignada. Elegí una salida y tocá «Asignar» en una fuente:" +
+                        " se cambia en caliente, sin que los receptores se desconecten.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NdiGlass.Muted
                 )
-                Text(
-                    "Resolución",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NdiGlass.Text
-                )
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        0 to "Nativa",
-                        1080 to "1080p",
-                        720 to "720p",
-                        540 to "540p",
-                        480 to "480p"
-                    ).forEach { (value, label) ->
-                        GlassChip(label, srtHeight == value, accent = SrtOrange) {
-                            onSrtVideo(value, srtBitrate)
-                        }
-                    }
-                }
-                Text(
-                    "Tasa de bits de vídeo",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NdiGlass.Text
-                )
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        0 to "Auto",
-                        1_500_000 to "1,5 Mb/s",
-                        2_500_000 to "2,5 Mb/s",
-                        4_000_000 to "4 Mb/s",
-                        6_000_000 to "6 Mb/s",
-                        8_000_000 to "8 Mb/s"
-                    ).forEach { (value, label) ->
-                        GlassChip(label, srtBitrate == value, accent = SrtOrange) {
-                            onSrtVideo(srtHeight, value)
-                        }
-                    }
-                }
-                Text(
-                    if (srtBitrate > 0) {
-                        String.format(
-                            java.util.Locale.US,
-                            "Sale a %.1f Mb/s de vídeo (más 128 kb/s de audio).",
-                            srtBitrate / 1_000_000f
+                routes.indices.forEach { index ->
+                    val info = infos[index]
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Salida ${index + 1}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (active == index) NdiGlass.BlueBright else NdiGlass.Text,
+                            modifier = Modifier.weight(1f)
                         )
-                    } else {
-                        "Automática: 6 Mb/s a 1080p, 4 Mb/s a 720p y 2,5 Mb/s por debajo."
-                    },
+                        GlassChip(
+                            if (active == index) "Elegida" else "Elegir",
+                            active == index
+                        ) { active = index }
+                        Spacer(Modifier.width(6.dp))
+                        GlassChip(
+                            if (info.running) "Cortar" else "Al aire",
+                            info.running,
+                            enabled = chosen[index] != null,
+                            accent = if (info.running) ToolGreen else null
+                        ) {
+                            val source = chosen[index]
+                            if (info.running) stopRoute(index)
+                            else if (source != null) startRoute(index, source, names[index])
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glassSurface(
+                                shape = RoundedCornerShape(14.dp),
+                                fillAlpha = 0.08f,
+                                elevation = 3
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = names[index],
+                                onValueChange = { value ->
+                                    names[index] = value.replace("\t", " ").take(48)
+                                    saveRouterRoutes(prefs, names, chosen)
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = NdiGlass.Text,
+                                    fontSize = 13.sp
+                                ),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                    NdiGlass.BlueBright
+                                )
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (info.running) "al aire" else "en espera",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (info.running) ToolGreen else NdiGlass.Muted
+                        )
+                    }
+                    Text(
+                        buildString {
+                            append("Fuente: ")
+                            append(info.source.ifBlank { "sin asignar" })
+                            if (info.running && info.size.isNotBlank()) {
+                                append(" · ").append(info.size)
+                                append(" · ").append(String.format("%.1f", info.fps)).append(" fps")
+                                append(" · ").append(String.format("%.1f", info.mbps)).append(" Mb/s")
+                                append(" · ").append(info.connections).append(" receptor(es)")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted
+                    )
+                }
+            }
+
+            GlassPanel {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Fuentes en la red",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = NdiGlass.Text,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "a la salida ${active + 1}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NdiGlass.Muted
+                    )
+                }
+                if (sources.isEmpty()) {
+                    Text(
+                        if (!net.local) {
+                            "Estás en datos móviles: conectate a la misma red que la PC (Wi-Fi o cable) " +
+                                "para ver sus fuentes NDI."
+                        } else {
+                            "Buscando fuentes NDI en " +
+                                net.address.ifBlank { "la red local" } + "…"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NdiGlass.Muted
+                    )
+                }
+                sources.forEach { source ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glassSurface(
+                                shape = RoundedCornerShape(16.dp),
+                                fillAlpha = 0.08f,
+                                elevation = 4
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                source.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NdiGlass.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (chosen[active]?.fullName == source.fullName) {
+                                    "ya está en la salida ${active + 1}"
+                                } else {
+                                    source.url
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NdiGlass.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = { assign(source) }) {
+                            Text("Asignar", color = NdiGlass.BlueBright)
+                        }
+                    }
+                }
+                Text(
+                    net.label + " · multicast " +
+                        if (net.multicast) "activo" else "apagado",
                     style = MaterialTheme.typography.labelSmall,
                     color = NdiGlass.Muted
+                )
+            }
+            notice?.let { message ->
+                StatusPill(
+                    running = false,
+                    text = message,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -6435,7 +5653,7 @@ private fun UvcTab(onMenu: () -> Unit) {
             return
         }
         source.onStatus = { status = it }
-        val started = source.start(target, "NDI App UVC (${target.product})", uvcHeight)
+        val started = source.start(target, "NDI For Android UVC (${target.product})", uvcHeight)
         active = if (started) target.deviceName else null
         if (!started) preview.clear()
         if (!started && status.isEmpty()) status = "No se pudo emitir la cámara"

@@ -23,7 +23,15 @@ import java.util.concurrent.TimeUnit
 /** Descubrimiento de fuentes NDI presentes en la red local. */
 class NdiFinder {
 
-    private var handle: Long = NdiNative.findCreate()
+    /**
+     * IPs que se consultan por unicast además de mDNS: otra placa de red, otra
+     * subred o un servidor NDI Discovery. Se fijan al crear la instancia, así
+     * que cambiarlas obliga a rehacer el finder.
+     */
+    var extraIps: String = ""
+        private set
+
+    private var handle: Long = 0L
 
     /** Última lista buena: un sondeo vacío no tiene por qué borrarla. */
     @Volatile
@@ -31,11 +39,17 @@ class NdiFinder {
     private var emptyPolls = 0
 
     val isAvailable: Boolean
-        get() = handle != 0L
+        @Synchronized get() = ensureHandle() != 0L
+
+    /** Crea libndi en el primer uso, ya con las IPs extra configuradas. */
+    private fun ensureHandle(): Long {
+        if (handle == 0L) handle = NdiNative.findCreate(extraIps)
+        return handle
+    }
 
     @Synchronized
     fun sources(timeoutMs: Int = 600): List<NdiSource> {
-        if (handle == 0L) return last
+        if (ensureHandle() == 0L) return last
         val raw = NdiNative.findSources(handle, timeoutMs) ?: return last
         val parsed = raw.map { entry ->
             val parts = entry.split('\t')
@@ -66,12 +80,13 @@ class NdiFinder {
      * de `find_get_current_sources`; con una instancia nueva eso no pasa.
      */
     @Synchronized
-    fun restart() {
+    fun restart(newExtraIps: String = extraIps) {
         if (handle != 0L) {
             NdiNative.findDestroy(handle)
             handle = 0L
         }
-        handle = NdiNative.findCreate()
+        extraIps = newExtraIps
+        handle = NdiNative.findCreate(extraIps)
         last = emptyList()
         emptyPolls = 0
     }
@@ -88,7 +103,7 @@ class NdiFinder {
 }
 
 /**
- * Descubrimiento continuo, compartido por el monitor y el mezclador.
+ * Descubrimiento continuo, compartido por el monitor y el router.
  *
  * Antes cada pestaña pedía fuentes cada 2,5 s con una espera corta: entre
  * consulta y consulta había dos segundos a ciegas y, si se reiniciaba el finder
@@ -110,6 +125,25 @@ object NdiDiscovery {
     @Volatile
     private var restartRequested = false
 
+    /** IPs extra o servidores Discovery que se consultan además de mDNS. */
+    @Volatile
+    private var extraIps = ""
+
+    /**
+     * Fija las IPs extra (separadas por coma, punto y coma, espacio o salto de
+     * línea) y rehace el finder si cambiaron. Sin esto, una fuente de otra
+     * subred o de otra placa de red sólo aparecía escribiendo su IP a mano.
+     */
+    fun configure(ips: String) {
+        val clean = ips.split(',', ';', '\n', ' ', '\t')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(",")
+        if (clean == extraIps) return
+        extraIps = clean
+        if (started) restartRequested = true
+    }
+
     private var thread: Thread? = null
 
     /** Última lista conocida; no bloquea ni toca la red. */
@@ -123,7 +157,7 @@ object NdiDiscovery {
             while (started) {
                 if (restartRequested) {
                     restartRequested = false
-                    runCatching { finder.restart() }
+                    runCatching { finder.restart(extraIps) }
                 }
                 // Espera larga: el hilo del finder de NDI escucha entre vueltas
                 // y la lista acumulada se mantiene.
@@ -230,7 +264,7 @@ class NdiReceiverController {
 
     /**
      * Cuadro RGBA tal como llega de la red, sin pasar por Bitmap. Lo usa el
-     * mezclador para subirlo a una textura GL mientras el búfer sigue válido.
+     * router para reenviarlo a su propia salida mientras el búfer sigue válido.
      */
     var onRgbaFrame: ((rgba: ByteArray, width: Int, height: Int) -> Unit)? = null
 
@@ -241,10 +275,10 @@ class NdiReceiverController {
         lowBandwidth: Boolean = false,
         /** Alto máximo del cuadro entregado a la UI; 0 deja el de la fuente. */
         maxHeight: () -> Int = { 0 },
-        /** null cuando sólo interesa el cuadro RGBA crudo (mezclador). */
+        /** null cuando sólo interesa el cuadro RGBA crudo (router). */
         onFrame: ((Bitmap) -> Unit)? = null,
         /**
-         * PCM recibido, para el mezclador de audio. Se llama desde el hilo de
+         * PCM recibido, para la salida del router. Se llama desde el hilo de
          * recepción y el búfer se reutiliza en el bloque siguiente: copiarlo si
          * se va a guardar.
          */

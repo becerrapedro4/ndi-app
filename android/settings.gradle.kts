@@ -14,5 +14,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "NDI App"
+rootProject.name = "NDI For Android"
 include(":app")
+include(":omt")

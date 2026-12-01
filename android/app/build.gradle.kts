@@ -14,11 +14,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.ndiapp.camera"
+        applicationId = "com.ndiapp.tools"
         minSdk = 26
         targetSdk = 34
-        versionCode = 72
-        versionName = "1.15.28"
+        versionCode = 7
+        versionName = "1.1.5"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -87,10 +87,6 @@ dependencies {
     implementation("androidx.camera:camera-view:1.3.4")
     implementation("androidx.camera:camera-video:1.3.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    // Recepción RTSP en el monitor: demux RTP y decodificado con MediaCodec.
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-exoplayer-rtsp:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
     implementation("androidx.annotation:annotation:1.8.2")
     // Captura UVC con libuvc (UVCAndroid): maneja endpoints isocronos y bulk y
     // convierte MJPEG/YUY2 a RGBA en C. La variante de app/libs trae el parche de

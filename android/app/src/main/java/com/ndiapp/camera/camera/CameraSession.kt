@@ -41,7 +41,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.ndiapp.camera.media.AudioCapture
 import com.ndiapp.camera.media.Yuv
-import com.ndiapp.camera.net.YuvFrame
 import com.ndiapp.camera.ndi.NdiNative
 import com.ndiapp.camera.ndi.NdiSender
 import java.io.File
@@ -104,42 +103,19 @@ class CameraSession(private val context: Context) {
      */
     var onPreviewFrame: ((Bitmap) -> Unit)? = null
 
-    /**
-     * Cuadro YUV crudo de la cámara. Lo usa la transmisión SRT: así se codifica
-     * sin abrir otra salida en la sesión de Camera2, que seguiría intacta.
-     */
-    var onYuvFrame: ((YuvFrame) -> Unit)? = null
-
-    /**
-     * Cuadro RGBA ya rotado, antes de NDI. Lo usa el mezclador: mientras haya
-     * un receptor puesto, el cuadro va al compositor en vez de salir directo.
-     */
-    @Volatile
-    var onRgbaFrame: ((ByteArray, Int, Int) -> Unit)? = null
-
-    /**
-     * PCM del micrófono tal como sale de la captura. Lo usa la salida SRT,
-     * que lleva el mismo sonido que la fuente NDI aunque NDI esté apagado.
-     */
-    var onAudioFrame: ((FloatArray, Int, Int, Int) -> Unit)? = null
-
     /** Nivel de pico del micrófono (izquierda, derecha) para el medidor. */
     var onAudioLevel: ((Float, Float) -> Unit)? = null
 
-    /** Ganancia del micrófono aplicada antes de NDI y SRT. */
+    /** Ganancia del micrófono aplicada antes de NDI. */
     private var audioGain = 1f
-
-    /** La salida SRT sigue usando el micrófono: cortar NDI no lo suelta. */
-    @Volatile
-    var keepAudioForSrt = false
 
     /** La cámara ya está abierta y sus rangos reales (ISO, EV, obturación) leídos. */
     var onCameraReady: (() -> Unit)? = null
 
     /**
      * El visor de cámara está a la vista. Al usar el monitor u otra pestaña
-     * se apaga la copia de cuadros para el visor, pero la cámara, NDI y SRT
-     * siguen trabajando.
+     * se apaga la copia de cuadros para el visor, pero la cámara y NDI siguen
+     * trabajando.
      */
     @Volatile
     var previewVisible: Boolean = true
@@ -321,12 +297,7 @@ class CameraSession(private val context: Context) {
                         if (rgbaBuffer.size < needed) rgbaBuffer = ByteArray(needed)
                         val dims = Yuv.toRgba(proxy, rotation, rgbaBuffer)
                         averageLuma = Yuv.averageLuma(proxy)
-                        val rgbSink = onRgbaFrame
-                        if (rgbSink != null) {
-                            rgbSink(rgbaBuffer, dims[0], dims[1])
-                        } else {
-                            sender?.sendVideo(rgbaBuffer, dims[0], dims[1], req.fps)
-                        }
+                        sender?.sendVideo(rgbaBuffer, dims[0], dims[1], req.fps)
                     } catch (t: Throwable) {
                         Log.w(TAG, "No se pudo procesar el frame", t)
                     } finally {
@@ -546,17 +517,6 @@ class CameraSession(private val context: Context) {
             val y = image.planes[0]
             val u = image.planes[1]
             val v = image.planes[2]
-            onYuvFrame?.let { callback ->
-                callback(
-                    YuvFrame(
-                        width, height,
-                        y.buffer, y.rowStride, y.pixelStride,
-                        u.buffer, u.rowStride, u.pixelStride,
-                        v.buffer, v.rowStride, v.pixelStride,
-                        image.timestamp
-                    )
-                )
-            }
             // El sensor entrega apaisado: se gira según cómo esté la pantalla,
             // así en landscape el cuadro sale derecho en vez de acostado.
             val rotation = camera2Source?.frameRotation ?: 0
@@ -569,12 +529,7 @@ class CameraSession(private val context: Context) {
             )
             averageLuma = Yuv.averageLuma(width, height, y.buffer, y.rowStride, y.pixelStride)
             publishPreview(dims[0], dims[1])
-            val rgbSink = onRgbaFrame
-            if (rgbSink != null) {
-                rgbSink(rgbaBuffer, dims[0], dims[1])
-            } else {
-                sender?.sendVideo(rgbaBuffer, dims[0], dims[1], fps)
-            }
+            sender?.sendVideo(rgbaBuffer, dims[0], dims[1], fps)
         } catch (t: Throwable) {
             Log.w(TAG, "No se pudo procesar el frame de Camera2", t)
         }
@@ -633,10 +588,7 @@ class CameraSession(private val context: Context) {
         val capture = AudioCapture(
             context,
             onBuffer = { pcm, samples, channels, rate ->
-                if (!muted) {
-                    sender?.sendAudio(pcm, samples, channels, rate)
-                    onAudioFrame?.invoke(pcm, samples, channels, rate)
-                }
+                if (!muted) sender?.sendAudio(pcm, samples, channels, rate)
             },
             onLevel = { left, right ->
                 if (!muted) onAudioLevel?.invoke(left, right)
@@ -693,11 +645,8 @@ class CameraSession(private val context: Context) {
     fun stopStreaming() {
         sender?.close()
         sender = null
-        // Si la salida SRT sigue al aire, el micrófono no se suelta.
-        if (!keepAudioForSrt) {
-            audio?.stop()
-            audio = null
-        }
+        audio?.stop()
+        audio = null
         if (request != null) onStatus?.invoke("Vista previa")
     }
 
@@ -871,32 +820,15 @@ class CameraSession(private val context: Context) {
         muted = value
     }
 
-    /** Enciende o apaga el micrófono de todas las salidas (NDI y SRT). */
+    /** Enciende o apaga el micrófono de la salida NDI. */
     fun setAudioEnabled(enabled: Boolean) {
         muted = !enabled
         val req = request ?: return
         request = req.copy(withAudio = enabled)
-        when {
-            enabled && keepAudioForSrt -> startAudio(req.copy(withAudio = true))
-            !enabled && sender == null -> {
-                audio?.stop()
-                audio = null
-            }
+        if (!enabled && sender == null) {
+            audio?.stop()
+            audio = null
         }
-    }
-
-    /** Arranca el micrófono para la salida SRT aunque NDI esté apagado. */
-    fun ensureAudioCapture() {
-        val req = request ?: return
-        if (!req.withAudio || audioSuspendedForRecording || audio != null) return
-        startAudio(req)
-    }
-
-    /** Suelta el micrófono cuando ninguna salida lo está usando. */
-    fun releaseAudioCaptureIfIdle() {
-        if (sender != null || audioSuspendedForRecording || keepAudioForSrt) return
-        audio?.stop()
-        audio = null
     }
 
     // ------------------------------------------------------------ grabación --
@@ -1006,7 +938,7 @@ class CameraSession(private val context: Context) {
         if (!audioSuspendedForRecording) return
         audioSuspendedForRecording = false
         val req = request ?: return
-        if (req.withAudio && (sender != null || keepAudioForSrt)) startAudio(req)
+        if (req.withAudio && sender != null) startAudio(req)
     }
 
     /** Copia la grabación a la galería para que quede visible fuera de la app. */
