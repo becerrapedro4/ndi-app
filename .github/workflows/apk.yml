@@ -48,13 +48,39 @@ jobs:
                "android/app/src/main/jniLibs/$abi/"
           done
 
-      - name: Compilar APK de release
+      # OMT no necesita librerías propietarias: su puente (omt_bridge.cpp) y el
+      # codec VMX viajan en el repo y CMake los compila dentro de Gradle. Se le
+      # pasa el NDK del runner por ANDROID_NDK_HOME para que AGP no intente
+      # descargar otra versión.
+      - name: Compilar los APK de release
         run: |
+          set -eux
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cd android
-          ./gradlew assembleRelease -PprebuiltNdi=true --no-daemon --console=plain
+          ./gradlew :app:assembleRelease :omt:assembleRelease \
+            -PprebuiltNdi=true --no-daemon --console=plain
 
-      - uses: actions/upload-artifact@v4
+      - name: Subir NDI For Android
+        uses: actions/upload-artifact@v4
         with:
           name: NDI-For-Android-apk
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      - name: Subir OMT For Android
+        uses: actions/upload-artifact@v4
+        with:
+          name: OMT-For-Android-apk
+          path: android/omt/build/outputs/apk/release/omt-release.apk
+          if-no-files-found: error
+
+      # ON Mobile queda fuera todavía. Para sumarlo hace falta:
+      #   1. que el build script deje de estar huérfano: hoy vive en
+      #      android/on/app/build.gradle.kts y settings.gradle.kts incluye ":on";
+      #   2. sacar nativeLibrary("libonopus.so"), que no es DSL de AGP, y
+      #      resolver de dónde sale libonopus.so (no está versionada);
+      #   3. declarar las dependencias que MainActivity usa (Compose ui,
+      #      foundation, material3, activity-compose, camera-*) y aplicar el
+      #      plugin org.jetbrains.kotlin.plugin.compose.
+      # Con eso, agregar :on:app:assembleRelease al gradle de arriba y un
+      # upload-artifact con android/on/app/build/outputs/apk/release/app-release.apk.
