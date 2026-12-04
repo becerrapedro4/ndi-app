@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OnMobile" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#00B300</item>
+        <item name="colorOnPrimary">#050505</item>
+        <item name="colorPrimaryContainer">#CCFFCC</item>
+        <item name="colorOnPrimaryContainer">#004D00</item>
+        <item name="colorSecondary">#84FF84</item>
+        <item name="colorBackground">#001F00</item>
+        <item name="colorOnBackground">#CCFFCC</item>
+        <item name="colorSurface">#002B00</item>
+        <item name="colorOnSurface">#CCFFCC</item>
+        <item name="colorSurfaceVariant">#003D00</item>
+        <item name="colorOnSurfaceVariant">#88FF88</item>
+    </style>
+</resources>
