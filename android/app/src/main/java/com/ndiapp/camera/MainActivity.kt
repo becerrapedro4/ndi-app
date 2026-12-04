@@ -24,6 +24,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.util.Rational
 import android.view.SurfaceView
+import android.view.WindowManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -99,6 +100,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -194,6 +196,8 @@ class MainActivity : ComponentActivity() {
             getSharedPreferences("ndi_monitor", MODE_PRIVATE)
                 .getString("extra_ips", "").orEmpty()
         )
+        // Always keep screen on while camera or monitor is active
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             NdiAppTheme {
                 NdiBackdrop { AppRoot() }
@@ -433,6 +437,15 @@ private fun AppRoot() {
         )
     }
     val camera = remember { CameraUi(context.applicationContext) }
+    // La lista vive aquí y no dentro de MediaTab: al cambiar de pestaña la
+    // pestaña se desmonta y su estado se perdería. Además se guarda en
+    // preferencias para que siga ahí al volver a abrir la app.
+    val playlist = rememberSaveable(stateSaver = mediaPlaylistSaver) {
+        mutableStateOf(MediaPlaylistStore.load(context))
+    }
+    LaunchedEffect(playlist.value) {
+        MediaPlaylistStore.save(context, playlist.value)
+    }
 
     /** Cambia de pantalla cuidando que la cámara siga emitiendo donde corresponde. */
     val open: (Screen) -> Unit = { target ->
@@ -521,7 +534,11 @@ private fun AppRoot() {
                     onMenu = { scope.launch { drawerState.open() } }
                 )
                 Screen.SCREEN -> ScreenTab(onMenu = { scope.launch { drawerState.open() } })
-                Screen.MULTIMEDIA -> MediaTab(onMenu = { scope.launch { drawerState.open() } })
+                Screen.MULTIMEDIA -> MediaTab(
+                    playlist = playlist.value,
+                    onPlaylistChange = { playlist.value = it },
+                    onMenu = { scope.launch { drawerState.open() } }
+                )
                 Screen.UVC -> UvcTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.AUDIO -> AudioTab(onMenu = { scope.launch { drawerState.open() } })
                 Screen.MONITOR -> MonitorTab(onMenu = { scope.launch { drawerState.open() } })
@@ -4467,12 +4484,51 @@ private fun AudioTab(onMenu: () -> Unit) {
 
 // -------------------------------------------------------------- multimedia --
 
+/** Serializa un elemento de la lista como «uri␁nombre␁tipo». */
+private fun MediaItem.encodeEntry(): String =
+    "${uri}\u0001${name.replace('\n', ' ')}\u0001${kind.name}"
+
+/** Reconstruye un elemento desde su forma guardada. */
+private fun decodeMediaEntry(entry: String): MediaItem? {
+    val parts = entry.split('\u0001')
+    if (parts.size < 3) return null
+    val kind = MediaKind.values().firstOrNull { it.name == parts[2] } ?: return null
+    return MediaItem(android.net.Uri.parse(parts[0]), parts[1], kind)
+}
+
+/** Guarda en preferencias la lista de Multimedia: no se pierde al cerrar la app. */
+private object MediaPlaylistStore {
+    private const val PREFS = "multimedia"
+    private const val KEY = "lista"
+
+    fun load(context: Context): List<MediaItem> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY, null) ?: return emptyList()
+        return raw.lineSequence().mapNotNull { decodeMediaEntry(it) }.toList()
+    }
+
+    fun save(context: Context, items: List<MediaItem>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY, items.joinToString("\n") { it.encodeEntry() })
+            .apply()
+    }
+}
+
+/** La lista sobrevive a la rotación y al cambio de pestaña. */
+private val mediaPlaylistSaver = listSaver<List<MediaItem>, String>(
+    save = { items -> items.map { it.encodeEntry() } },
+    restore = { saved -> saved.mapNotNull { decodeMediaEntry(it) } }
+)
+
 /** Lista de reproducción de vídeo, fotos y audio publicada como fuente NDI. */
 @Composable
-private fun MediaTab(onMenu: () -> Unit) {
+private fun MediaTab(
+    playlist: List<MediaItem>,
+    onPlaylistChange: (List<MediaItem>) -> Unit,
+    onMenu: () -> Unit
+) {
     val context = LocalContext.current
     val player = remember { MediaPlaylistPlayer(context.applicationContext) }
-    var playlist by remember { mutableStateOf(emptyList<MediaItem>()) }
     var current by remember { mutableIntStateOf(-1) }
     var status by remember { mutableStateOf("Añade archivos para empezar") }
     var playing by remember { mutableStateOf(false) }
@@ -4550,7 +4606,7 @@ private fun MediaTab(onMenu: () -> Unit) {
             status = "No se reconocieron esos archivos"
             return
         }
-        playlist = playlist + added
+        onPlaylistChange(playlist + added)
         bindPlayer()
         val from = if (current >= 0) current else 0
         sending = player.start(playlist, "NDI For Android Multimedia", from)
@@ -4718,7 +4774,7 @@ private fun MediaTab(onMenu: () -> Unit) {
                         if (playlist.isNotEmpty()) {
                             PrimaryAction("Limpiar", Modifier.weight(1f)) {
                                 player.close()
-                                playlist = emptyList()
+                                onPlaylistChange(emptyList())
                                 current = -1
                                 sending = false
                                 playing = false

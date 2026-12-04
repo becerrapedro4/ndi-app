@@ -51,6 +51,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -191,6 +192,12 @@ class CameraSession(private val context: Context) {
     private var sender: NdiSender? = null
     private var audio: AudioCapture? = null
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // La conversión de cada cuadro cuesta varios milisegundos: si corriera en
+    // el hilo de la cámara, frenaría el autoenfoque y la exposición (la imagen
+    // se veía entrecortada). Va en su propio hilo y los cuadros que sobran se
+    // descartan en vez de acumularse.
+    private val frameExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val frameBusy = AtomicBoolean(false)
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var rgbaBuffer = ByteArray(0)
@@ -490,7 +497,7 @@ class CameraSession(private val context: Context) {
             Log.w(TAG, "Camera2: $message")
             onStatus?.invoke(message)
         }
-        source.onFrame = { image -> deliverCamera2Frame(image, req.fps) }
+        source.onFrame = { image -> deliverCamera2FrameAsync(image, req.fps) }
         source.open(logical, physicalId, view, req.height, req.fps, req.fullSensor)
         previewAspect = source.previewAspect
         minZoom = source.minZoom
@@ -505,6 +512,30 @@ class CameraSession(private val context: Context) {
         onCameraReady?.invoke()
         onStatus?.invoke(if (sender != null) "Enviando «${req.ndiName}»" else "Vista previa")
         return true
+    }
+
+    /**
+     * Entrega el cuadro al hilo de procesado. Devuelve true cuando el cuadro
+     * queda a cargo de ese hilo; si ya hay uno en curso se descarta, así la
+     * cámara nunca espera por la conversión ni por el envío.
+     */
+    private fun deliverCamera2FrameAsync(image: Image, fps: Int): Boolean {
+        if (!frameBusy.compareAndSet(false, true)) return false
+        return try {
+            frameExecutor.execute {
+                try {
+                    deliverCamera2Frame(image, fps)
+                } finally {
+                    image.close()
+                    frameBusy.set(false)
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "No se pudo encolar el cuadro de Camera2", t)
+            frameBusy.set(false)
+            false
+        }
     }
 
     /** Frame YUV de Camera2 -> RGBA -> NDI. */
@@ -543,6 +574,8 @@ class CameraSession(private val context: Context) {
         val callback = onPreviewFrame ?: return
         if (!previewVisible) return
         if (width <= 0 || height <= 0) return
+        // Ya hay un cuadro esperando al hilo principal: no se copia otro.
+        if (previewPending) return
         val bytes = width * height * 4
         if (bytes > rgbaBuffer.size) return
         val bitmap = previewBitmap?.takeIf { it.width == width && it.height == height }
@@ -555,8 +588,6 @@ class CameraSession(private val context: Context) {
         buffer.put(rgbaBuffer, 0, bytes)
         buffer.rewind()
         bitmap.copyPixelsFromBuffer(buffer)
-        // Sin acumular avisos: si el hilo principal va lento, se salta cuadros.
-        if (previewPending) return
         previewPending = true
         mainHandler.post {
             previewPending = false

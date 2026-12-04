@@ -71,7 +71,8 @@ class Camera2LensSource(private val context: Context) {
         val withRecorder: Boolean
     )
 
-    var onFrame: ((Image) -> Unit)? = null
+    /** Entrega un cuadro YUV; devuelve true si el receptor se encarga de cerrarlo. */
+    var onFrame: ((Image) -> Boolean)? = null
     var onStatus: ((String) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
@@ -429,13 +430,13 @@ class Camera2LensSource(private val context: Context) {
             framesSeen++
             // La lente entrega imagen: los fallos anteriores quedaron atrás.
             sessionFailures = 0
-            try {
-                onFrame?.invoke(image)
+            val handled = try {
+                onFrame?.invoke(image) ?: false
             } catch (t: Throwable) {
                 Log.w(TAG, "Frame descartado", t)
-            } finally {
-                image.close()
+                false
             }
+            if (!handled) image.close()
         }, frameHandler)
         reader = created
         return created
