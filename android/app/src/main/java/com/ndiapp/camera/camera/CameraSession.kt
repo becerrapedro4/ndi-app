@@ -595,23 +595,47 @@ class CameraSession(private val context: Context) {
         }
     }
 
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
     /** Crea la fuente NDI y empieza a enviar los frames de la vista previa. */
     fun startStreaming(): Boolean {
         val req = request ?: return false
         if (sender != null) return true
-        if (!NdiNative.init()) {
-            onStatus?.invoke("El runtime de NDI no está disponible")
-            return false
+        return try {
+            if (!NdiNative.init()) {
+                onStatus?.invoke("El runtime de NDI no está disponible")
+                return false
+            }
+            val newSender = NdiSender(req.ndiName)
+            if (!newSender.isValid) {
+                onStatus?.invoke("No se pudo crear la fuente NDI")
+                return false
+            }
+            sender = newSender
+            if (req.withAudio && !audioSuspendedForRecording) startAudio(req)
+            // Mantener la CPU y la pantalla despiertas mientras se transmite.
+            acquireWakeLock()
+            onStatus?.invoke("Enviando «${req.ndiName}»")
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "No se pudo iniciar la emisión NDI", t)
+            onStatus?.invoke("No se pudo iniciar la emisión: ${t.message ?: t.javaClass.simpleName}")
+            false
         }
-        val newSender = NdiSender(req.ndiName)
-        if (!newSender.isValid) {
-            onStatus?.invoke("No se pudo crear la fuente NDI")
-            return false
-        }
-        sender = newSender
-        if (req.withAudio && !audioSuspendedForRecording) startAudio(req)
-        onStatus?.invoke("Enviando «${req.ndiName}»")
-        return true
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+        wakeLock = pm?.newWakeLock(
+            android.os.PowerManager.PARTIAL_WAKE_LOCK or android.os.PowerManager.ON_AFTER_RELEASE,
+            "ndiapp:streaming"
+        )?.apply { setReferenceCounted(false); acquire() }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
     }
 
     private fun startAudio(req: CameraRequest) {
@@ -678,6 +702,7 @@ class CameraSession(private val context: Context) {
         sender = null
         audio?.stop()
         audio = null
+        releaseWakeLock()
         if (request != null) onStatus?.invoke("Vista previa")
     }
 
@@ -688,6 +713,7 @@ class CameraSession(private val context: Context) {
         request = null
         analysis?.clearAnalyzer()
         analysis = null
+        releaseWakeLock()
         runCatching { provider?.unbindAll() }
         provider = null
         camera = null

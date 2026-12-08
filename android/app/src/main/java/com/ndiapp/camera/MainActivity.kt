@@ -4502,15 +4502,19 @@ private object MediaPlaylistStore {
     private const val KEY = "lista"
 
     fun load(context: Context): List<MediaItem> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return emptyList()
-        return raw.lineSequence().mapNotNull { decodeMediaEntry(it) }.toList()
+        return runCatching {
+            val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY, null) ?: return emptyList()
+            raw.lineSequence().mapNotNull { decodeMediaEntry(it) }.toList()
+        }.getOrDefault(emptyList())
     }
 
     fun save(context: Context, items: List<MediaItem>) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY, items.joinToString("\n") { it.encodeEntry() })
-            .apply()
+        runCatching {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY, items.joinToString("\n") { it.encodeEntry() })
+                .commit()
+        }
     }
 }
 
