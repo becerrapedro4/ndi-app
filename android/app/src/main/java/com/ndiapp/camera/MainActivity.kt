@@ -116,8 +116,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -136,6 +136,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -687,6 +689,8 @@ private class CameraUi(val appContext: Context) {
         DualLayout.values().firstOrNull { it.name == prefs.getString("dual_layout", DualLayout.OFF.name) }
             ?: DualLayout.OFF
     )
+    var pipX by mutableStateOf(0.66f)
+    var pipY by mutableStateOf(0.66f)
     // La barra de zoom arranca cerrada: el visor queda despejado y la barra
     // sólo aparece cuando se pide desde el dock.
     var zoomShown by mutableStateOf(false)
@@ -1164,6 +1168,12 @@ private fun CameraUi.setDual(layout: DualLayout, lifecycleOwner: LifecycleOwner)
     restart(lifecycleOwner)
 }
 
+private fun CameraUi.setPipPosition(x: Float, y: Float) {
+    pipX = x.coerceIn(0f, 1f)
+    pipY = y.coerceIn(0f, 1f)
+    session?.setPipPosition(pipX, pipY)
+}
+
 private fun CameraUi.cycleDual(lifecycleOwner: LifecycleOwner) {
     val next = when (dual) {
         DualLayout.OFF -> DualLayout.SIDE_BY_SIDE
@@ -1445,6 +1455,12 @@ private fun CameraScreen(
                 )
         )
         if (camera.grid) FramingGrid()
+
+        // En modo dual PiP, un asa arrastrable permite mover el recuadro de la
+        // cámara inversa a la posición deseada dentro del cuadro principal.
+        if (camera.dual == DualLayout.PIP) {
+            PipDragHandle(camera = camera, bottomBars = bottomBars)
+        }
 
         // Al emitir queda una línea roja fija en el borde superior y, si otro
         // equipo está recibiendo la fuente, un tally estable debajo de la cabecera.
@@ -2706,7 +2722,7 @@ private fun VerticalZoom(
 // ------------------------------------------------------------ launcher -----
 
 /** Icono de una tarjeta del launcher, dibujado en Canvas (sin assets). */
-private enum class ToolGlyph { CAMERA, MONITOR, SCREEN, AUDIO, MEDIA, USB, ROUTER }
+private enum class ToolGlyph { CAMERA, MONITOR, SCREEN, AUDIO, MEDIA, USB, ROUTER, DISCOVERY }
 
 private data class ToolEntry(
     val title: String,
@@ -2762,6 +2778,11 @@ private val toolEntries = listOf(
         "Router NDI",
         "Cada fuente de la red sale con el nombre que elijas",
         ToolGlyph.ROUTER, ToolMint, Screen.ROUTER
+    ),
+    ToolEntry(
+        "Descubrimiento NDI",
+        "IPs extra y servidor NDI Discovery",
+        ToolGlyph.DISCOVERY, ToolCyan, Screen.DISCOVERY
     )
 )
 
@@ -3046,6 +3067,10 @@ private fun DrawScope.drawToolGlyph(glyph: ToolGlyph, color: Color) {
                 strokeWidth = thin.width,
                 cap = StrokeCap.Round
             )
+        }
+        ToolGlyph.DISCOVERY -> {
+            drawCircle(color, radius = w * 0.30f, center = Offset(w * 0.45f, h * 0.45f), style = line)
+            drawLine(color, Offset(w * 0.68f, h * 0.68f), Offset(w * 0.88f, h * 0.88f), strokeWidth = line.width, cap = StrokeCap.Round)
         }
     }
 }
@@ -3342,6 +3367,70 @@ private fun Modifier.shadowGlassBlue(shape: androidx.compose.ui.graphics.Shape):
         ambientColor = NdiGlass.Blue.copy(alpha = 0.55f),
         spotColor = NdiGlass.Blue.copy(alpha = 0.4f)
     )
+
+@Composable
+private fun PipDragHandle(camera: CameraUi, bottomBars: Int) {
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .padding(bottom = with(LocalDensity.current) { bottomBars.toDp() })
+    ) {
+        val density = LocalDensity.current
+        val containerW = with(density) { maxWidth.toPx() }
+        val videoH = with(density) { maxHeight.toPx() }
+        val fullSensor = camera.fullSensor
+        val outAspect = if (fullSensor) 3f / 4f else 9f / 16f
+        val scale = minOf(containerW / outAspect, videoH)
+        val dispW = outAspect * scale
+        val dispH = scale
+        val offX = (containerW - dispW) / 2f
+        val offY = (videoH - dispH) / 2f
+        val pipW = dispW * 0.32f
+        val pipH = pipW * (if (fullSensor) 4f / 3f else 16f / 9f)
+        val pipLeft = offX + camera.pipX * (dispW - pipW)
+        val pipTop = offY + camera.pipY * (dispH - pipH)
+
+        var dragging by remember { mutableStateOf(false) }
+        var dragOrigin by remember { mutableStateOf(IntOffset(pipLeft.toInt(), pipTop.toInt())) }
+
+        val popupOffset = if (dragging) dragOrigin else IntOffset(pipLeft.toInt(), pipTop.toInt())
+
+        Popup(
+            alignment = Alignment.TopStart,
+            offset = popupOffset,
+            properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false)
+        ) {
+            Box(
+                Modifier
+                    .size(with(density) { pipW.toDp() }, with(density) { pipH.toDp() })
+                    .border(2.dp, Color.White)
+                    .background(Color(0x22FFFFFF))
+                    .pointerInput(camera.dual) {
+                        detectDragGestures(
+                            onDragStart = { pos ->
+                                if (pos.x in 0f..pipW && pos.y in 0f..pipH) {
+                                    dragging = true
+                                    dragOrigin = IntOffset(pipLeft.toInt(), pipTop.toInt())
+                                }
+                            },
+                            onDrag = { change, _ ->
+                                if (!dragging) return@detectDragGestures
+                                change.consume()
+                                val absX = dragOrigin.x + change.position.x
+                                val absY = dragOrigin.y + change.position.y
+                                val newX = ((absX - offX - pipW / 2f) / (dispW - pipW)).coerceIn(0f, 1f)
+                                val newY = ((absY - offY - pipH / 2f) / (dispH - pipH)).coerceIn(0f, 1f)
+                                camera.setPipPosition(newX, newY)
+                            },
+                            onDragEnd = { dragging = false },
+                            onDragCancel = { dragging = false }
+                        )
+                    }
+            )
+        }
+    }
+}
+
 
 @Composable
 private fun FramingGrid() {
@@ -3671,6 +3760,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
     LaunchedEffect(Unit) {
         // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
         NdiDiscovery.start()
+        NdiDiscovery.configure(context.getSharedPreferences("ndi_monitor", Context.MODE_PRIVATE).getString("extra_ips", "").orEmpty())
         while (true) {
             // Con datos móviles activos los sockets del proceso tienen que
             // quedar en una placa local o el anuncio de las fuentes no llega.
@@ -4899,6 +4989,7 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
     LaunchedEffect(Unit) {
         // Esta pestaña puede ser la primera que se abre: el buscador arranca acá.
         NdiDiscovery.start()
+        NdiDiscovery.configure(prefs.getString("extra_ips", "").orEmpty())
         while (true) {
             withContext(Dispatchers.IO) { ensureLocalBinding(context) }
             MulticastLock.ensure(context)
