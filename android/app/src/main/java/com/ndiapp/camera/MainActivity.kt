@@ -140,6 +140,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ndiapp.camera.camera.CameraLens
@@ -437,6 +439,20 @@ private fun AppRoot() {
         )
     }
     val camera = remember { CameraUi(context.applicationContext) }
+    // Android le corta la cámara a las apps que pasan a segundo plano. Antes
+    // los reintentos se gastaban ahí (el sistema responde "disabled by policy")
+    // y al volver la cámara quedaba muerta: ahora se pausan y se reabre al volver.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> camera.session.onHostResumed()
+                Lifecycle.Event.ON_STOP -> camera.session.onHostPaused()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // La lista vive aquí y no dentro de MediaTab: al cambiar de pestaña la
     // pestaña se desmonta y su estado se perdería. Además se guarda en
     // preferencias para que siga ahí al volver a abrir la app.

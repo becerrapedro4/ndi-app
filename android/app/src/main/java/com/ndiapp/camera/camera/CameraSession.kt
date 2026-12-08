@@ -233,6 +233,16 @@ class CameraSession(private val context: Context) {
         runCatching { analysis?.targetRotation = rotation }
     }
 
+    /** La app pasa a segundo plano: Android le corta la cámara. */
+    fun onHostPaused() {
+        camera2Source?.onHostPaused()
+    }
+
+    /** Vuelve al frente: la cámara se reabre enseguida, sin gastar reintentos. */
+    fun onHostResumed() {
+        camera2Source?.onHostResumed()
+    }
+
     /** Abre la cámara y mantiene la vista previa, todavía sin emitir por NDI. */
     fun start(previewView: PreviewView, owner: LifecycleOwner, req: CameraRequest) {
         request = req

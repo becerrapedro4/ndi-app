@@ -203,6 +203,10 @@ class Camera2LensSource(private val context: Context) {
     /** Cuadros entregados a la app: si sigue en 0, la sesión abrió sin imagen. */
     private var framesSeen = 0L
 
+    /** La app está en segundo plano: Android no permite usar la cámara ahí. */
+    @Volatile
+    private var hostPaused = false
+
     private var recorder: MediaRecorder? = null
     private var recordingFile: File? = null
     private var pendingRecorderStart = false
@@ -219,10 +223,7 @@ class Camera2LensSource(private val context: Context) {
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             previewSurface = null
-            val configured = session
-            session = null
-            runCatching { configured?.stopRepeating() }
-            runCatching { configured?.close() }
+            dropSession()
         }
     }
 
@@ -303,8 +304,34 @@ class Camera2LensSource(private val context: Context) {
             }
     }
 
+    /**
+     * La app pasó a segundo plano. Android rechaza la cámara ahí ("disabled by
+     * policy"), así que no se gastan reintentos: se reabre al volver.
+     */
+    fun onHostPaused() {
+        hostPaused = true
+        mainHandler.removeCallbacks(reopenRunnable)
+        mainHandler.removeCallbacks(openTimeout)
+    }
+
+    /** La app volvió al frente: se reabre ya, sin esperar la espera creciente. */
+    fun onHostResumed() {
+        if (closed || !hostPaused) return
+        hostPaused = false
+        reopenAttempts = 0
+        mainHandler.removeCallbacks(reopenRunnable)
+        when {
+            device != null -> if (session == null) startSessionIfReady()
+            opening -> mainHandler.postDelayed(openTimeout, 4_000)
+            // Android levanta el bloqueo de segundo plano un instante después de
+            // ON_START: pedirla en el acto devolvía "disabled by policy" y el
+            // usuario veía el error antes de que la imagen volviera.
+            else -> mainHandler.postDelayed(reopenRunnable, 350)
+        }
+    }
+
     private fun scheduleReopen() {
-        if (closed) return
+        if (closed || hostPaused) return
         if (reopenAttempts >= MAX_REOPEN_ATTEMPTS) {
             onError?.invoke("La cámara no vuelve a responder; ciérrala y vuelve a abrirla")
             return
@@ -316,13 +343,13 @@ class Camera2LensSource(private val context: Context) {
     }
 
     private val reopenRunnable = Runnable {
-        if (closed || device != null) return@Runnable
+        if (closed || hostPaused || device != null) return@Runnable
         openDevice()
     }
 
     /** Si el sistema nunca contesta la apertura, se vuelve a intentar. */
     private val openTimeout = Runnable {
-        if (closed || device != null || !opening) return@Runnable
+        if (closed || hostPaused || device != null || !opening) return@Runnable
         opening = false
         lastFailure = "la cámara no respondió"
         onError?.invoke("La cámara no respondió; reintentando")
@@ -341,7 +368,7 @@ class Camera2LensSource(private val context: Context) {
         }
 
         override fun onCameraAvailable(cameraId: String) {
-            if (closed || cameraId != logicalId) return
+            if (closed || hostPaused || cameraId != logicalId) return
             if (!cameraUnavailable || device != null || opening) return
             cameraUnavailable = false
             mainHandler.removeCallbacks(reopenRunnable)
@@ -370,6 +397,7 @@ class Camera2LensSource(private val context: Context) {
             camera.close()
             if (device === camera) device = null
             cameraUnavailable = true
+            dropSession()
             onError?.invoke("La cámara se desconectó; reintentando")
             scheduleReopen()
         }
@@ -378,8 +406,18 @@ class Camera2LensSource(private val context: Context) {
             opening = false
             camera.close()
             if (device === camera) device = null
+            dropSession()
             lastFailure = "error $error"
             onError?.invoke("La cámara falló (error $error); reintentando")
+            scheduleReopen()
+        }
+
+        /** El sistema cerró el dispositivo (pasa al pasar la app a segundo plano). */
+        override fun onClosed(camera: CameraDevice) {
+            opening = false
+            if (device === camera) device = null
+            cameraUnavailable = true
+            dropSession()
             scheduleReopen()
         }
     }
@@ -440,6 +478,21 @@ class Camera2LensSource(private val context: Context) {
         }, frameHandler)
         reader = created
         return created
+    }
+
+    /**
+     * Descarta la sesión de captura. Con el dispositivo cerrado por el sistema
+     * la sesión queda muerta pero no nula, y `startSessionIfReady()` la tomaba
+     * como buena: la cámara se reabría sin sesión y la vista previa quedaba
+     * negra al volver del segundo plano.
+     */
+    private fun dropSession() {
+        val current = session
+        session = null
+        configuringSession = false
+        mainHandler.removeCallbacks(frameWatchdog)
+        runCatching { current?.stopRepeating() }
+        runCatching { current?.close() }
     }
 
     private fun closeReader(target: ImageReader?) {
