@@ -212,12 +212,12 @@ class CameraSession(private val context: Context) {
     private var camera2Control: Camera2CameraControl? = null
 
     private var camera2Source: Camera2LensSource? = null
-    private var dualSource: Camera2LensSource? = null
+    @Volatile private var dualSource: Camera2LensSource? = null
     private val dualExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val dualBusy = AtomicBoolean(false)
-    private var dualRgba = ByteArray(0)
-    private var dualWidth = 0
-    private var dualHeight = 0
+    @Volatile private var dualRgba = ByteArray(0)
+    @Volatile private var dualWidth = 0
+    @Volatile private var dualHeight = 0
     private val composer = DualComposer()
     private var surfaceView: SurfaceView? = null
     private var videoCapture: VideoCapture<Recorder>? = null
@@ -555,9 +555,17 @@ class CameraSession(private val context: Context) {
             return
         }
         val source = Camera2LensSource(context)
+        source.allowReopen = false
         dualSource = source
         source.onStatus = { }
-        source.onError = { message -> Log.w(TAG, "Cámara dual: $message") }
+        source.onError = { message ->
+            Log.w(TAG, "Cámara dual: $message")
+            // No se reintenta: si el equipo no admite la segunda cámara, la fuente
+            // principal sigue emitiendo sola.
+            dualSource = null
+            dualWidth = 0
+            dualHeight = 0
+        }
         source.onFrame = { image -> deliverDualFrameAsync(image) }
         // Superficie propia que nunca se engancha a la ventana: la segunda cámara
         // no necesita vista previa, sólo el lector de análisis.

@@ -1164,6 +1164,16 @@ private fun CameraUi.setDual(layout: DualLayout, lifecycleOwner: LifecycleOwner)
     restart(lifecycleOwner)
 }
 
+private fun CameraUi.cycleDual(lifecycleOwner: LifecycleOwner) {
+    val next = when (dual) {
+        DualLayout.OFF -> DualLayout.SIDE_BY_SIDE
+        DualLayout.SIDE_BY_SIDE -> DualLayout.STACKED
+        DualLayout.STACKED -> DualLayout.PIP
+        DualLayout.PIP -> DualLayout.OFF
+    }
+    setDual(next, lifecycleOwner)
+}
+
 /** Fija el aumento sobre la lente abierta (0,5× … máximo del sensor). */
 private fun CameraUi.setZoomTo(ratio: Float) {
     zoom = ratio.coerceIn(minZoom, maxZoom)
@@ -1646,7 +1656,8 @@ private fun CameraScreen(
                 onZoom = { camera.zoomShown = !camera.zoomShown },
                 onQuality = { camera.cycleQuality(lifecycleOwner) },
                 // Solo oculta la interfaz: la emisión sigue activa.
-                onHide = { chrome = false },
+                onDual = { camera.cycleDual(lifecycleOwner) },
+                dualActive = camera.dual != DualLayout.OFF,
                 proOpen = camera.proOpen,
                 onPro = { camera.proOpen = !camera.proOpen }
             )
@@ -1948,7 +1959,8 @@ private fun ControlDock(
     onQuality: () -> Unit,
     onFrame: () -> Unit,
     onZoom: () -> Unit,
-    onHide: () -> Unit,
+    onDual: () -> Unit,
+    dualActive: Boolean,
     proOpen: Boolean,
     onPro: () -> Unit
 ) {
@@ -2000,7 +2012,8 @@ private fun ControlDock(
                 onQuality = onQuality,
                 onFrame = onFrame,
                 onZoom = onZoom,
-                onHide = onHide,
+                onDual = onDual,
+                dualActive = dualActive,
                 proOpen = proOpen,
                 onPro = onPro
             )
@@ -2034,7 +2047,8 @@ private fun RowScope.DockItems(
     onQuality: () -> Unit,
     onFrame: () -> Unit,
     onZoom: () -> Unit,
-    onHide: () -> Unit,
+    dualActive: Boolean,
+    onDual: () -> Unit,
     proOpen: Boolean,
     onPro: () -> Unit
 ) {
@@ -2053,7 +2067,7 @@ private fun RowScope.DockItems(
     DockAction(DockIcon.QUALITY, quality, false, wide, slot, onQuality)
     DockAction(DockIcon.ASPECT, frameLabel, false, wide, slot, onFrame)
     DockAction(DockIcon.ZOOM, "Zoom", zoomShown, wide, slot, onZoom)
-    DockAction(DockIcon.HIDE, "Ocultar", false, wide, slot, onHide)
+    DockAction(DockIcon.DUAL, "Dual", dualActive, wide, slot, onDual)
     DockAction(DockIcon.SETTINGS, "Pro", proOpen, wide, slot, onPro)
 }
 
@@ -2099,7 +2113,7 @@ private fun RecordButton(
     }
 }
 
-private enum class DockIcon { GRID, MIC, TORCH, LENS, FLIP, QUALITY, ASPECT, ZOOM, HIDE, SETTINGS, MEDIA }
+private enum class DockIcon { GRID, MIC, TORCH, LENS, FLIP, QUALITY, ASPECT, ZOOM, DUAL, SETTINGS, MEDIA }
 
 @Composable
 private fun DockAction(
@@ -2359,15 +2373,10 @@ private fun DrawScope.drawDockIcon(icon: DockIcon, color: Color) {
             drawPath(play, color)
         }
 
-        DockIcon.HIDE -> {
-            drawOval(
-                color = color,
-                topLeft = Offset(w * 0.1f, h * 0.3f),
-                size = Size(w * 0.8f, h * 0.4f),
-                style = stroke
-            )
-            drawCircle(color, radius = w * 0.11f, center = Offset(w * 0.5f, h * 0.5f))
-            drawLine(color, Offset(w * 0.18f, h * 0.84f), Offset(w * 0.82f, h * 0.16f), strokeWidth = stroke.width)
+        DockIcon.DUAL -> {
+            // Dos cuadros solapados: la cámara principal y la inversa.
+            drawRect(color, topLeft = Offset(w * 0.08f, h * 0.18f), size = Size(w * 0.55f, h * 0.64f), style = stroke)
+            drawRect(color, topLeft = Offset(w * 0.37f, h * 0.18f), size = Size(w * 0.55f, h * 0.64f), style = stroke)
         }
     }
 }
@@ -2429,20 +2438,9 @@ private fun ProStrip(
             )
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        // Botón NDI de la sección pro: pastilla de vidrio azul sobre el obturador.
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
         ) {
-            NdiProPill(
-                running = camera.running,
-                onToggle = {
-                    if (camera.running) camera.stop() else camera.start(lifecycleOwner)
-                }
-            )
-        }
         Row(
+
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -2474,53 +2472,6 @@ private fun ProStrip(
                 }
             }
         }
-    }
-}
-
-/** Pastilla azul de vidrio: abre o cierra la emisión NDI desde la tira pro. */
-@Composable
-private fun NdiProPill(running: Boolean, onToggle: () -> Unit) {
-    val shape = RoundedCornerShape(50)
-    Row(
-        Modifier
-            .clip(shape)
-            .background(
-                if (running) {
-                    Brush.horizontalGradient(
-                        listOf(NdiGlass.Blue, Color(0xFF0A4FB0))
-                    )
-                } else {
-                    Brush.horizontalGradient(
-                        listOf(
-                            NdiGlass.Blue.copy(alpha = 0.26f),
-                            NdiGlass.Blue.copy(alpha = 0.10f)
-                        )
-                    )
-                }
-            )
-            .border(
-                1.dp,
-                if (running) NdiGlass.BlueBright else NdiGlass.Blue.copy(alpha = 0.55f),
-                shape
-            )
-            .clickable { onToggle() }
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-        Box(
-            Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(if (running) Color.White else NdiGlass.BlueBright)
-        )
-        Text(
-            if (running) "NDI · EN VIVO" else "NDI · EMITIR",
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.4.sp,
-            color = Color.White
-        )
     }
 }
 
@@ -3153,7 +3104,7 @@ private fun MenuSheet(
                     selected = screen == Screen.HOME
                 ) { onSelect(Screen.HOME) }
                 MenuEntry(
-                    icon = DockIcon.HIDE,
+                    icon = DockIcon.MEDIA,
                     title = "Monitor NDI",
                     subtitle = "Ver las fuentes NDI de la red",
                     selected = screen == Screen.MONITOR

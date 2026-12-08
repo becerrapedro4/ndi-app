@@ -207,6 +207,9 @@ class Camera2LensSource(private val context: Context) {
     @Volatile
     private var hostPaused = false
 
+    /** Si es false, un fallo no programa reaperturas (p. ej. la cámara inversa del modo dual). */
+    var allowReopen: Boolean = true
+
     private var recorder: MediaRecorder? = null
     private var recordingFile: File? = null
     private var pendingRecorderStart = false
@@ -331,7 +334,7 @@ class Camera2LensSource(private val context: Context) {
     }
 
     private fun scheduleReopen() {
-        if (closed || hostPaused) return
+        if (closed || hostPaused || !allowReopen) return
         if (reopenAttempts >= MAX_REOPEN_ATTEMPTS) {
             onError?.invoke("La cámara no vuelve a responder; ciérrala y vuelve a abrirla")
             return
