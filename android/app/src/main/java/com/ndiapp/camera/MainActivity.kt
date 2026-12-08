@@ -3946,7 +3946,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NdiGlass.Muted
                             )
-                            listOf(0 to "Nativa", 720 to "720p", 540 to "540p")
+                            listOf(0 to "Nativa", 720 to "720p", 540 to "540p", 360 to "360p")
                                 .forEach { option ->
                                     GlassChip(option.second, rxHeight == option.first) {
                                         rxHeight = option.first
@@ -3968,6 +3968,8 @@ private fun MonitorTab(onMenu: () -> Unit) {
                                     "cuadro 1080p."
                                 540 -> "540p: el visor mueve el 25 % de los píxeles de un " +
                                     "cuadro 1080p."
+                                360 -> "360p: ultra bajo consumo, ideal para equipos de gama " +
+                                    "baja o redes lentas (~16 % de los píxeles de 1080p)."
                                 else -> "Nativa: el cuadro llega al tamaño de la fuente."
                             } + " " + when {
                                 !reducedRx ->

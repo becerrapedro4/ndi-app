@@ -666,12 +666,21 @@ private class FrameRenderer(private val onFrame: (ByteArray, Int, Int) -> Unit) 
     private fun applySize() {
         if (videoWidth <= 0 || videoHeight <= 0) return
         val swapped = rotation == 90 || rotation == 270
-        val width = if (swapped) videoHeight else videoWidth
-        val height = if (swapped) videoWidth else videoHeight
+        var width = if (swapped) videoHeight else videoWidth
+        var height = if (swapped) videoWidth else videoHeight
+        // Limita la salida a 720p: glReadPixels es síncrono y a resolución
+        // completa (1080p/4K) no da tiempo al frame siguiente, lo que provoca
+        // tartamudeo y acumulación de frames en la SurfaceTexture.
+        val maxSide = 1280
+        if (width > maxSide || height > maxSide) {
+            val s = minOf(maxSide.toFloat() / width, maxSide.toFloat() / height)
+            width = (width * s).toInt().coerceAtLeast(16)
+            height = (height * s).toInt().coerceAtLeast(16)
+        }
         if (width == outWidth && height == outHeight && fbo != 0) return
         outWidth = width
         outHeight = height
-        surfaceTexture?.setDefaultBufferSize(videoWidth, videoHeight)
+        surfaceTexture?.setDefaultBufferSize(width, height)
         frameBytes = ByteArray(width * height * 4)
         pixels = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
         setupFramebuffer(width, height)
