@@ -278,14 +278,9 @@ class NdiReceiverController {
     /** Serializa el arranque y el cierre: libndi no admite usarse y destruirse a la vez. */
     private val lock = Any()
 
-    // El audio va en su propio hilo: un write bloqueante no puede frenar el vídeo.
-    private val audioQueue = ArrayBlockingQueue<AudioBlock>(16)
-
+    /** Salida de audio de la sesión actual; cada una trae su hilo y su cola. */
     @Volatile
-    private var audioWriter: Thread? = null
-
-    @Volatile
-    private var audioProblem = ""
+    private var audio: AudioWriter? = null
 
     @Volatile
     private var levelLeft = 0f
@@ -336,7 +331,9 @@ class NdiReceiverController {
         // puente avisa con el tipo 7 que el cuadro no entraba.
         var rgbaBuffer = ByteArray(1920 * 1080 * 4)
         val pcmBuffer = FloatArray(48_000 * 2)
-        startAudioWriter()
+        val audioOut = AudioWriter()
+        audioOut.start()
+        audio = audioOut
 
         job = scope.launch(Dispatchers.Default) {
             var sourceFrame: Bitmap? = null
@@ -430,9 +427,7 @@ class NdiReceiverController {
                                 channels,
                                 poll[5]
                             )
-                            if (!audioQueue.offer(block)) {
-                                audioProblem = "la salida de audio no da abasto"
-                            }
+                            audioOut.offer(block)
                         }
                     }
                 }
@@ -453,7 +448,7 @@ class NdiReceiverController {
                         audioRate = audioRate,
                         audioChannels = audioChannels,
                         audioPackets = audioPackets,
-                        audioProblem = audioProblem,
+                        audioProblem = audioOut.problem,
                         width = shownWidth,
                         height = shownHeight
                     )
@@ -488,33 +483,68 @@ class NdiReceiverController {
         levelRight = maxOf(rmsRight, levelRight)
     }
 
-    /** Hilo propio del audio: escribe en el AudioTrack sin frenar la recepción. */
-    private fun startAudioWriter() {
-        if (audioWriter != null) return
-        val thread = Thread {
-            // El AudioTrack vive en este hilo: lo crea, escribe y libera él.
-            // Android no admite liberarlo desde otro hilo mientras hay un
-            // `write` en curso: libaudioclient caía en `releaseBuffer` con el
-            // puntero nativo ya nulo y el proceso moría con SIGSEGV.
-            val sink = TrackSink()
-            try {
-                while (!Thread.currentThread().isInterrupted) {
-                    val block = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }
-                        .getOrNull() ?: continue
-                    audioProblem = runCatching {
-                        sink.write(block.pcm, block.samples, block.channels, block.rate)
-                    }.getOrElse { error ->
-                        "error de audio: ${error.message ?: error.javaClass.simpleName}"
+    /**
+     * Salida de audio de una sesión del monitor.
+     *
+     * Cada instancia tiene su propia cola y su propio hilo, que es el único que
+     * toca el AudioTrack: lo crea, lo escribe y lo libera al salir. Android no
+     * admite liberarlo desde otro hilo con un `write` en curso —así moría el
+     * proceso con SIGSEGV en el hilo `ndi-recv-audio`— y cerrar no espera a
+     * nadie, para no clavar la UI mientras el hilo termina el bloque actual.
+     */
+    private class AudioWriter {
+
+        /** Un segundo de bloques de 20 ms: absorbe ráfagas sin perder muestras. */
+        private val queue = ArrayBlockingQueue<AudioBlock>(50)
+
+        @Volatile
+        var problem = ""
+            private set
+
+        @Volatile
+        private var closed = false
+
+        private var thread: Thread? = null
+
+        fun start() {
+            if (thread != null) return
+            val worker = Thread {
+                // Prioridad de audio: el escalado del vídeo no puede dejarlo
+                // sin CPU y provocar cortes.
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
+                )
+                val sink = TrackSink()
+                try {
+                    while (!closed) {
+                        val block = runCatching { queue.poll(200, TimeUnit.MILLISECONDS) }
+                            .getOrNull() ?: continue
+                        problem = runCatching {
+                            sink.write(block.pcm, block.samples, block.channels, block.rate)
+                        }.getOrElse { error ->
+                            "error de audio: ${error.message ?: error.javaClass.simpleName}"
+                        }
                     }
+                } finally {
+                    sink.release()
                 }
-            } finally {
-                sink.release()
             }
+            thread = worker
+            worker.name = "ndi-recv-audio"
+            worker.isDaemon = true
+            worker.start()
         }
-        thread.name = "ndi-recv-audio"
-        thread.isDaemon = true
-        audioWriter = thread
-        thread.start()
+
+        fun offer(block: AudioBlock) {
+            if (closed) return
+            if (!queue.offer(block)) problem = "la salida de audio no da abasto"
+        }
+
+        /** Corta la salida sin esperar al hilo; el AudioTrack lo libera él. */
+        fun close() {
+            closed = true
+            queue.clear()
+        }
     }
 
     /** Devuelve un mensaje si la salida de audio no pudo escribirse. */
@@ -636,21 +666,11 @@ class NdiReceiverController {
         }.start()
     }
 
-    /**
-     * Corta la salida de audio. El AudioTrack lo libera el hilo de audio al
-     * salir: liberarlo desde acá mientras `write` estaba dentro de
-     * libaudioclient era justamente el SIGSEGV del hilo `ndi-recv-audio`.
-     */
+    /** Corta la salida de audio sin bloquear: el hilo libera su AudioTrack al salir. */
     private fun releaseAudio() {
-        val writer = audioWriter
-        audioWriter = null
-        audioQueue.clear()
-        if (writer != null) {
-            writer.interrupt()
-            // Espera corta: si está dentro de `write`, el bloque termina solo y
-            // el hilo sale; esperarlo más tiempo colgaría la UI al cerrar.
-            runCatching { writer.join(1_500) }
-        }
+        val writer = audio
+        audio = null
+        writer?.close()
         levelLeft = 0f
         levelRight = 0f
     }
