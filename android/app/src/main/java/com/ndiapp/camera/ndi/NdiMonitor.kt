@@ -277,9 +277,6 @@ class NdiReceiverController {
 
     /** Serializa el arranque y el cierre: libndi no admite usarse y destruirse a la vez. */
     private val lock = Any()
-    private var track: AudioTrack? = null
-    private var trackRate = 0
-    private var trackChannels = 0
 
     // El audio va en su propio hilo: un write bloqueante no puede frenar el vídeo.
     private val audioQueue = ArrayBlockingQueue<AudioBlock>(16)
@@ -495,10 +492,23 @@ class NdiReceiverController {
     private fun startAudioWriter() {
         if (audioWriter != null) return
         val thread = Thread {
-            while (!Thread.currentThread().isInterrupted) {
-                val block = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }
-                    .getOrNull() ?: continue
-                audioProblem = writeAudio(block.pcm, block.samples, block.channels, block.rate)
+            // El AudioTrack vive en este hilo: lo crea, escribe y libera él.
+            // Android no admite liberarlo desde otro hilo mientras hay un
+            // `write` en curso: libaudioclient caía en `releaseBuffer` con el
+            // puntero nativo ya nulo y el proceso moría con SIGSEGV.
+            val sink = TrackSink()
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    val block = runCatching { audioQueue.poll(200, TimeUnit.MILLISECONDS) }
+                        .getOrNull() ?: continue
+                    audioProblem = runCatching {
+                        sink.write(block.pcm, block.samples, block.channels, block.rate)
+                    }.getOrElse { error ->
+                        "error de audio: ${error.message ?: error.javaClass.simpleName}"
+                    }
+                }
+            } finally {
+                sink.release()
             }
         }
         thread.name = "ndi-recv-audio"
@@ -507,54 +517,68 @@ class NdiReceiverController {
         thread.start()
     }
 
-    private fun stopAudioWriter() {
-        audioWriter?.interrupt()
-        audioWriter = null
-        audioQueue.clear()
-    }
-
     /** Devuelve un mensaje si la salida de audio no pudo escribirse. */
-    private fun writeAudio(data: FloatArray, samples: Int, channels: Int, rate: Int): String {
-        if (samples <= 0 || channels <= 0 || rate <= 0) return ""
-        if (track == null || trackRate != rate || trackChannels != channels) {
-            track?.release()
-            val channelMask =
-                if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
-            val minimum = AudioTrack.getMinBufferSize(
-                rate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_FLOAT
-            )
-            track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
+    private class TrackSink {
+
+        private var track: AudioTrack? = null
+        private var openRate = 0
+        private var openChannels = 0
+
+        fun write(data: FloatArray, samples: Int, channels: Int, rate: Int): String {
+            if (samples <= 0 || channels <= 0 || rate <= 0) return ""
+            if (track == null || openRate != rate || openChannels != channels) {
+                release()
+                val channelMask =
+                    if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+                val minimum = AudioTrack.getMinBufferSize(
+                    rate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_FLOAT
                 )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setSampleRate(rate)
-                        .setChannelMask(channelMask)
+                track = runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                                .setSampleRate(rate)
+                                .setChannelMask(channelMask)
+                                .build()
+                        )
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setBufferSizeInBytes(maxOf(minimum, rate * channels * 4 / 5))
                         .build()
-                )
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(maxOf(minimum, rate * channels * 4 / 5))
-                .build()
-            trackRate = rate
-            trackChannels = channels
-            track?.play()
+                }.getOrNull()
+                openRate = rate
+                openChannels = channels
+                track?.play()
+            }
+            // Bloqueante a propósito: mantiene el audio en tiempo real y evita
+            // descartar muestras cuando el buffer se llena.
+            val result = runCatching {
+                track?.write(data, 0, samples * channels, AudioTrack.WRITE_BLOCKING)
+            }
+            return when {
+                result.isFailure -> "error de salida: ${result.exceptionOrNull()?.message}"
+                (result.getOrNull() ?: 0) < 0 -> "la salida de audio rechazó el bloque"
+                else -> ""
+            }
         }
-        // Bloqueante a propósito: mantiene el audio en tiempo real y evita
-        // descartar muestras cuando el buffer se llena.
-        val result = runCatching {
-            track?.write(data, 0, samples * channels, AudioTrack.WRITE_BLOCKING)
-        }
-        return when {
-            result.isFailure -> "error de salida: ${result.exceptionOrNull()?.message}"
-            (result.getOrNull() ?: 0) < 0 -> "la salida de audio rechazó el bloque"
-            else -> ""
+
+        fun release() {
+            track?.let {
+                runCatching { it.pause() }
+                runCatching { it.flush() }
+                runCatching { it.release() }
+            }
+            track = null
+            openRate = 0
+            openChannels = 0
         }
     }
 
@@ -612,19 +636,21 @@ class NdiReceiverController {
         }.start()
     }
 
+    /**
+     * Corta la salida de audio. El AudioTrack lo libera el hilo de audio al
+     * salir: liberarlo desde acá mientras `write` estaba dentro de
+     * libaudioclient era justamente el SIGSEGV del hilo `ndi-recv-audio`.
+     */
     private fun releaseAudio() {
-        stopAudioWriter()
-        track?.let {
-            try {
-                it.pause()
-                it.flush()
-            } catch (_: Exception) {
-            }
-            it.release()
+        val writer = audioWriter
+        audioWriter = null
+        audioQueue.clear()
+        if (writer != null) {
+            writer.interrupt()
+            // Espera corta: si está dentro de `write`, el bloque termina solo y
+            // el hilo sale; esperarlo más tiempo colgaría la UI al cerrar.
+            runCatching { writer.join(1_500) }
         }
-        track = null
-        trackRate = 0
-        trackChannels = 0
         levelLeft = 0f
         levelRight = 0f
     }
