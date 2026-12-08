@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(ndi_app SHARED ndi_bridge.cpp)
 
+# El APK de depuración compila el puente sin optimizar y la conversión de
+# cuadros necesita velocidad incluso en debug: a 1080p se procesa un cuadro
+# cada 33 ms para sostener 30 fps.
+target_compile_options(ndi_app PRIVATE -O3)
+
 # Cabeceras del SDK de NDI (MIT), incluidas en ndi-sdk/include.
 target_include_directories(ndi_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ndi-sdk/include)
 

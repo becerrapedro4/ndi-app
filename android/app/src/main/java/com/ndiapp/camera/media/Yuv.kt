@@ -53,6 +53,16 @@ object Yuv {
         val dstH = if (swap) srcW else srcH
         require(buffer.size >= dstW * dstH * 4) { "buffer demasiado pequeño" }
 
+        // En C++ tarda milisegundos; el bucle de abajo es el respaldo cuando
+        // la librería nativa no está disponible.
+        YuvNative.toRgba(
+            srcW, srcH, rotationDegrees,
+            yBuf, yRowStride, yPixelStride,
+            uBuf, uRowStride, uPixelStride,
+            vBuf, vRowStride, vPixelStride,
+            buffer
+        )?.let { return it }
+
         for (sy in 0 until srcH) {
             val yBase = sy * yRowStride
             val uvRow = sy / 2
@@ -141,4 +151,57 @@ object Yuv {
         value > 255 -> 255
         else -> value
     }
+}
+
+/**
+ * Conversión YUV_420_888 -> RGBA en C++, en el mismo puente JNI de la app.
+ * Si la librería no está (compilación con las librerías nativas pregrabadas o
+ * un ABI sin puente) devuelve null y [Yuv.toRgba] usa el bucle de Kotlin.
+ */
+private object YuvNative {
+
+    private var usable = runCatching { System.loadLibrary("ndi_app") }.isSuccess
+
+    fun toRgba(
+        srcW: Int,
+        srcH: Int,
+        rotationDegrees: Int,
+        yBuf: ByteBuffer,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBuf: ByteBuffer,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBuf: ByteBuffer,
+        vRowStride: Int,
+        vPixelStride: Int,
+        buffer: ByteArray
+    ): IntArray? {
+        if (!usable) return null
+        return runCatching {
+            nativeToRgba(
+                srcW, srcH, rotationDegrees,
+                yBuf, yRowStride, yPixelStride,
+                uBuf, uRowStride, uPixelStride,
+                vBuf, vRowStride, vPixelStride,
+                buffer
+            )
+        }.onFailure { usable = false }.getOrNull()
+    }
+
+    private external fun nativeToRgba(
+        srcW: Int,
+        srcH: Int,
+        rotationDegrees: Int,
+        yBuf: ByteBuffer,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBuf: ByteBuffer,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBuf: ByteBuffer,
+        vRowStride: Int,
+        vPixelStride: Int,
+        buffer: ByteArray
+    ): IntArray?
 }

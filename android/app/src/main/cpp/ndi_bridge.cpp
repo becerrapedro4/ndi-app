@@ -359,4 +359,82 @@ Java_com_ndiapp_camera_ndi_NdiNative_recvDestroy(JNIEnv *, jobject, jlong handle
     delete receiver;
 }
 
+// ------------------------------------------------- YUV_420_888 -> RGBA ----
+
+// La versión de Kotlin llamaba a ByteBuffer.get() tres veces por píxel (unos
+// seis millones de llamadas por cuadro a 1080p) y tardaba ~570 ms: la vista
+// previa se quedaba en 1,5 fps. Esto recorre los planos directamente y escribe
+// el destino en orden, sin salpicar la memoria como hacía la rotación en Kotlin.
+JNIEXPORT jintArray JNICALL
+Java_com_ndiapp_camera_media_YuvNative_nativeToRgba(JNIEnv *env, jobject, jint src_w, jint src_h,
+                                              jint rotation,
+                                              jobject y_buf, jint y_row, jint y_step,
+                                              jobject u_buf, jint u_row, jint u_step,
+                                              jobject v_buf, jint v_row, jint v_step,
+                                              jbyteArray out) {
+    const auto *y = static_cast<const uint8_t *>(env->GetDirectBufferAddress(y_buf));
+    const auto *u = static_cast<const uint8_t *>(env->GetDirectBufferAddress(u_buf));
+    const auto *v = static_cast<const uint8_t *>(env->GetDirectBufferAddress(v_buf));
+    if (!y || !u || !v || !out || src_w <= 0 || src_h <= 0) return nullptr;
+
+    const bool swap = rotation == 90 || rotation == 270;
+    const int dst_w = swap ? src_h : src_w;
+    const int dst_h = swap ? src_w : src_h;
+    if (env->GetArrayLength(out) < static_cast<jsize>(dst_w) * dst_h * 4) return nullptr;
+
+    auto *dst = static_cast<uint8_t *>(env->GetPrimitiveArrayCritical(out, nullptr));
+    if (!dst) return nullptr;
+
+    for (int dy = 0; dy < dst_h; ++dy) {
+        uint8_t *row = dst + static_cast<size_t>(dy) * dst_w * 4;
+        for (int dx = 0; dx < dst_w; ++dx) {
+            int sx;
+            int sy;
+            switch (rotation) {
+                case 90:
+                    sx = dy;
+                    sy = src_h - 1 - dx;
+                    break;
+                case 180:
+                    sx = src_w - 1 - dx;
+                    sy = src_h - 1 - dy;
+                    break;
+                case 270:
+                    sx = src_w - 1 - dy;
+                    sy = dx;
+                    break;
+                default:
+                    sx = dx;
+                    sy = dy;
+                    break;
+            }
+            const int luma = y[static_cast<size_t>(sy) * y_row + static_cast<size_t>(sx) * y_step];
+            const int cb = u[static_cast<size_t>(sy >> 1) * u_row +
+                            static_cast<size_t>(sx >> 1) * u_step] - 128;
+            const int cr = v[static_cast<size_t>(sy >> 1) * v_row +
+                            static_cast<size_t>(sx >> 1) * v_step] - 128;
+            const int c = luma < 16 ? 0 : luma - 16;
+            int r = (298 * c + 409 * cr + 128) >> 8;
+            int g = (298 * c - 100 * cb - 208 * cr + 128) >> 8;
+            int b = (298 * c + 516 * cb + 128) >> 8;
+            r = r < 0 ? 0 : (r > 255 ? 255 : r);
+            g = g < 0 ? 0 : (g > 255 ? 255 : g);
+            b = b < 0 ? 0 : (b > 255 ? 255 : b);
+            uint8_t *pixel = row + static_cast<size_t>(dx) * 4;
+            pixel[0] = static_cast<uint8_t>(r);
+            pixel[1] = static_cast<uint8_t>(g);
+            pixel[2] = static_cast<uint8_t>(b);
+            pixel[3] = 255;
+        }
+    }
+
+    env->ReleasePrimitiveArrayCritical(out, dst, 0);
+
+    jintArray result = env->NewIntArray(2);
+    if (!result) return nullptr;
+    const jint dims[2] = {dst_w, dst_h};
+    env->SetIntArrayRegion(result, 0, 2, dims);
+    return result;
+}
+
 }  // extern "C"
