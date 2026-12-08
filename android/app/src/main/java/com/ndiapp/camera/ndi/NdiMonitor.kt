@@ -33,10 +33,22 @@ class NdiFinder {
 
     private var handle: Long = 0L
 
-    /** Última lista buena: un sondeo vacío no tiene por qué borrarla. */
-    @Volatile
-    private var last: List<NdiSource> = emptyList()
+    /**
+     * Fuentes oídas y cuándo se las oyó por última vez. El finder de NDI puede
+     * devolver una lista vacía aunque las fuentes sigan en la red: mientras la
+     * Wi-Fi se reasocia, con el ahorro de energía del adaptador que filtra el
+     * multicast o durante los primeros segundos de un finder recién creado.
+     * Antes se borraba todo a los tres sondeos vacíos y las fuentes aparecían y
+     * desaparecían solas; ahora cada una se descarta recién cuando pasa
+     * [STALE_MS] sin que nadie la anuncie.
+     */
+    private val known = LinkedHashMap<String, Entry>()
+
     private var emptyPolls = 0
+
+    private var lastRecreate = Long.MIN_VALUE / 2
+
+    private class Entry(val source: NdiSource, var lastSeen: Long)
 
     val isAvailable: Boolean
         @Synchronized get() = ensureHandle() != 0L
@@ -49,29 +61,49 @@ class NdiFinder {
 
     @Synchronized
     fun sources(timeoutMs: Int = 600): List<NdiSource> {
-        if (ensureHandle() == 0L) return last
-        val raw = NdiNative.findSources(handle, timeoutMs) ?: return last
-        val parsed = raw.map { entry ->
-            val parts = entry.split('\t')
-            NdiSource(
-                name = parts.firstOrNull()?.substringAfterLast('(', parts.first())?.trimEnd(')')
-                    ?: parts.first(),
-                fullName = parts.firstOrNull().orEmpty(),
-                url = parts.getOrNull(1).orEmpty()
-            )
-        }
-        if (parsed.isEmpty()) {
-            // El finder de NDI tarda en poblarse y cada espera puede vencer sin
-            // novedades. Borrar la lista en el primer vacío hacía que las
-            // fuentes aparecieran y desaparecieran mientras se buscaban.
+        if (ensureHandle() == 0L) return visible()
+        val raw = NdiNative.findSources(handle, timeoutMs) ?: return visible()
+        val now = SystemClock.elapsedRealtime()
+        if (raw.isEmpty()) {
             emptyPolls++
-            if (emptyPolls < 3) return last
-            last = emptyList()
-        } else {
-            emptyPolls = 0
-            last = parsed
+            // Una sequía larga suele ser el socket del finder quedándose sordo
+            // tras un cambio de red: se rehace sin tocar lo que ya se conoce.
+            if (emptyPolls >= EMPTY_POLLS_BEFORE_RECREATE &&
+                now - lastRecreate >= RECREATE_COOLDOWN_MS
+            ) {
+                lastRecreate = now
+                emptyPolls = 0
+                recreate()
+            }
+            return visible(now)
         }
-        return last
+        emptyPolls = 0
+        for (entry in raw) {
+            val parts = entry.split('\t')
+            val fullName = parts.firstOrNull().orEmpty()
+            val url = parts.getOrNull(1).orEmpty()
+            val name = fullName.substringAfterLast('(', fullName).trimEnd(')')
+                .ifBlank { fullName }
+            known[fullName.ifBlank { url }] = Entry(NdiSource(name, fullName, url), now)
+        }
+        return visible(now)
+    }
+
+    /** Fuentes vivas, en el orden en que se conocieron. */
+    private fun visible(now: Long = SystemClock.elapsedRealtime()): List<NdiSource> {
+        val iterator = known.entries.iterator()
+        while (iterator.hasNext()) {
+            if (now - iterator.next().value.lastSeen > STALE_MS) iterator.remove()
+        }
+        return known.values.map { it.source }
+    }
+
+    private fun recreate() {
+        if (handle != 0L) {
+            NdiNative.findDestroy(handle)
+            handle = 0L
+        }
+        handle = NdiNative.findCreate(extraIps)
     }
 
     /**
@@ -81,14 +113,12 @@ class NdiFinder {
      */
     @Synchronized
     fun restart(newExtraIps: String = extraIps) {
-        if (handle != 0L) {
-            NdiNative.findDestroy(handle)
-            handle = 0L
-        }
         extraIps = newExtraIps
-        handle = NdiNative.findCreate(extraIps)
-        last = emptyList()
+        recreate()
+        // La lista conocida se conserva: el finder nuevo tarda en poblarse y
+        // vaciarla hacía desaparecer las fuentes al cambiar de red.
         emptyPolls = 0
+        lastRecreate = SystemClock.elapsedRealtime()
     }
 
     @Synchronized
@@ -97,8 +127,18 @@ class NdiFinder {
             NdiNative.findDestroy(handle)
             handle = 0L
         }
-        last = emptyList()
+        known.clear()
         emptyPolls = 0
+    }
+
+    private companion object {
+        /** Sin noticias de una fuente durante este tiempo, se la quita. */
+        const val STALE_MS = 30_000L
+
+        /** Sondeos vacíos seguidos (~1 s cada uno) antes de rehacer el finder. */
+        const val EMPTY_POLLS_BEFORE_RECREATE = 10
+
+        const val RECREATE_COOLDOWN_MS = 20_000L
     }
 }
 
@@ -151,17 +191,21 @@ object NdiDiscovery {
 
     @Synchronized
     fun start() {
-        if (started) return
+        // Si el hilo anterior murió, se vuelve a levantar: antes `started`
+        // quedaba en true y la búsqueda no volvía nunca.
+        if (thread?.isAlive == true) return
         started = true
         val worker = Thread {
             while (started) {
-                if (restartRequested) {
-                    restartRequested = false
-                    runCatching { finder.restart(extraIps) }
+                runCatching {
+                    if (restartRequested) {
+                        restartRequested = false
+                        finder.restart(extraIps)
+                    }
+                    // Espera larga: el hilo del finder de NDI escucha entre
+                    // vueltas y la lista acumulada se mantiene.
+                    current = finder.sources(900)
                 }
-                // Espera larga: el hilo del finder de NDI escucha entre vueltas
-                // y la lista acumulada se mantiene.
-                current = finder.sources(900)
                 runCatching { Thread.sleep(100) }
             }
         }
