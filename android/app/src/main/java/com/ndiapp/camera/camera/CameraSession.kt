@@ -64,7 +64,9 @@ data class CameraRequest(
     val withAudio: Boolean,
     /** true = 4:3 con el sensor completo; false = 16:9 recortado. */
     val fullSensor: Boolean,
-    val ndiName: String
+    val ndiName: String,
+    /** Modo dual: la cámara inversa se compone sobre la principal. */
+    val dual: DualLayout = DualLayout.OFF
 )
 
 /** Lente trasera disponible en el dispositivo (ultra gran angular, principal, tele). */
@@ -210,6 +212,13 @@ class CameraSession(private val context: Context) {
     private var camera2Control: Camera2CameraControl? = null
 
     private var camera2Source: Camera2LensSource? = null
+    private var dualSource: Camera2LensSource? = null
+    private val dualExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val dualBusy = AtomicBoolean(false)
+    private var dualRgba = ByteArray(0)
+    private var dualWidth = 0
+    private var dualHeight = 0
+    private val composer = DualComposer()
     private var surfaceView: SurfaceView? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
@@ -236,11 +245,13 @@ class CameraSession(private val context: Context) {
     /** La app pasa a segundo plano: Android le corta la cámara. */
     fun onHostPaused() {
         camera2Source?.onHostPaused()
+        dualSource?.onHostPaused()
     }
 
     /** Vuelve al frente: la cámara se reabre enseguida, sin gastar reintentos. */
     fun onHostResumed() {
         camera2Source?.onHostResumed()
+        dualSource?.onHostResumed()
     }
 
     /** Abre la cámara y mantiene la vista previa, todavía sin emitir por NDI. */
@@ -521,7 +532,69 @@ class CameraSession(private val context: Context) {
         cameraId = lens.id
         onCameraReady?.invoke()
         onStatus?.invoke(if (sender != null) "Enviando «${req.ndiName}»" else "Vista previa")
+        if (req.dual.isOn) openDualSource(req)
         return true
+    }
+
+    /** Abre la cámara inversa en un segundo dispositivo para el modo dual. */
+    private fun openDualSource(req: CameraRequest) {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val wanted = if (req.lensFacing == CameraSelector.LENS_FACING_BACK) {
+            CameraSelector.LENS_FACING_FRONT
+        } else {
+            CameraSelector.LENS_FACING_BACK
+        }
+        val id = manager.cameraIdList.firstOrNull { cameraId ->
+            runCatching {
+                manager.getCameraCharacteristics(cameraId)
+                    .get(CameraCharacteristics.LENS_FACING) == wanted
+            }.getOrDefault(false)
+        }
+        if (id == null) {
+            onStatus?.invoke("El equipo no tiene la cámara inversa")
+            return
+        }
+        val source = Camera2LensSource(context)
+        dualSource = source
+        source.onStatus = { }
+        source.onError = { message -> Log.w(TAG, "Cámara dual: $message") }
+        source.onFrame = { image -> deliverDualFrameAsync(image) }
+        // Superficie propia que nunca se engancha a la ventana: la segunda cámara
+        // no necesita vista previa, sólo el lector de análisis.
+        source.open(id, null, SurfaceView(context), minOf(req.height, 720), req.fps, req.fullSensor)
+    }
+
+    private fun deliverDualFrameAsync(image: android.media.Image): Boolean {
+        if (!dualBusy.compareAndSet(false, true)) return false
+        return try {
+            dualExecutor.execute {
+                try {
+                    val needed = image.width * image.height * 4
+                    if (dualRgba.size < needed) dualRgba = ByteArray(needed)
+                    val y = image.planes[0]; val u = image.planes[1]; val v = image.planes[2]
+                    val rotation = dualSource?.frameRotation ?: 0
+                    val dims = Yuv.toRgba(
+                        image.width, image.height, rotation,
+                        y.buffer, y.rowStride, y.pixelStride,
+                        u.buffer, u.rowStride, u.pixelStride,
+                        v.buffer, v.rowStride, v.pixelStride,
+                        dualRgba
+                    )
+                    dualWidth = dims[0]
+                    dualHeight = dims[1]
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Cuadro dual descartado", t)
+                } finally {
+                    image.close()
+                    dualBusy.set(false)
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "No se pudo encolar el cuadro dual", t)
+            dualBusy.set(false)
+            false
+        }
     }
 
     /**
@@ -569,8 +642,17 @@ class CameraSession(private val context: Context) {
                 rgbaBuffer
             )
             averageLuma = Yuv.averageLuma(width, height, y.buffer, y.rowStride, y.pixelStride)
-            publishPreview(dims[0], dims[1])
-            sender?.sendVideo(rgbaBuffer, dims[0], dims[1], fps)
+            val layout = request?.dual ?: DualLayout.OFF
+            val composed = layout.isOn && dualWidth > 0 && dualHeight > 0 &&
+                composer.compose(layout, rgbaBuffer, dims[0], dims[1], dualRgba, dualWidth, dualHeight)
+            if (composed) {
+                val bytes = composer.frame ?: rgbaBuffer
+                publishPreview(bytes, composer.width, composer.height)
+                sender?.sendVideo(bytes, composer.width, composer.height, fps)
+            } else {
+                publishPreview(rgbaBuffer, dims[0], dims[1])
+                sender?.sendVideo(rgbaBuffer, dims[0], dims[1], fps)
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "No se pudo procesar el frame de Camera2", t)
         }
@@ -580,14 +662,14 @@ class CameraSession(private val context: Context) {
      * Copia el cuadro RGBA a un mapa de bits y avisa al visor. El mapa se reutiliza
      * mientras el tamaño no cambie: crear uno por cuadro a 1080p cuesta demasiado.
      */
-    private fun publishPreview(width: Int, height: Int) {
+    private fun publishPreview(source: ByteArray, width: Int, height: Int) {
         val callback = onPreviewFrame ?: return
         if (!previewVisible) return
         if (width <= 0 || height <= 0) return
         // Ya hay un cuadro esperando al hilo principal: no se copia otro.
         if (previewPending) return
         val bytes = width * height * 4
-        if (bytes > rgbaBuffer.size) return
+        if (bytes > source.size) return
         val bitmap = previewBitmap?.takeIf { it.width == width && it.height == height }
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
                 previewBitmap = it
@@ -595,7 +677,7 @@ class CameraSession(private val context: Context) {
         val buffer = previewBuffer?.takeIf { it.capacity() >= bytes }
             ?: ByteBuffer.allocateDirect(bytes).also { previewBuffer = it }
         buffer.clear()
-        buffer.put(rgbaBuffer, 0, bytes)
+        buffer.put(source, 0, bytes)
         buffer.rewind()
         bitmap.copyPixelsFromBuffer(buffer)
         previewPending = true
@@ -720,6 +802,11 @@ class CameraSession(private val context: Context) {
         stopRecordingInternal(notify = false)
         camera2Source?.close()
         camera2Source = null
+        dualSource?.close()
+        dualSource = null
+        dualRgba = ByteArray(0)
+        dualWidth = 0
+        dualHeight = 0
         request = null
         analysis?.clearAnalyzer()
         analysis = null

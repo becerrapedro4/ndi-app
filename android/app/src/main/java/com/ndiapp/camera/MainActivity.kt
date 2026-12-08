@@ -147,6 +147,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ndiapp.camera.camera.CameraLens
 import com.ndiapp.camera.camera.CameraRequest
 import com.ndiapp.camera.camera.CameraSession
+import com.ndiapp.camera.camera.DualLayout
 import com.ndiapp.camera.media.AudioNdiSource
 import com.ndiapp.camera.media.MediaItem
 import com.ndiapp.camera.media.MediaKind
@@ -682,6 +683,10 @@ private class CameraUi(val appContext: Context) {
     var fps by mutableIntStateOf(prefs.getInt("quality_fps", 30))
     // Encuadre de la fuente NDI: 16:9 recorta el sensor, 4:3 usa el sensor completo.
     var fullSensor by mutableStateOf(prefs.getBoolean("full_sensor", false))
+    var dual by mutableStateOf(
+        DualLayout.values().firstOrNull { it.name == prefs.getString("dual_layout", DualLayout.OFF.name) }
+            ?: DualLayout.OFF
+    )
     // La barra de zoom arranca cerrada: el visor queda despejado y la barra
     // sólo aparece cuando se pide desde el dock.
     var zoomShown by mutableStateOf(false)
@@ -1059,7 +1064,8 @@ private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
     fps = fps,
     withAudio = withAudio,
     fullSensor = fullSensor,
-    ndiName = ndiName
+    ndiName = ndiName,
+    dual = dual
 )
 
 /** Deja la cámara encendida en el visor aunque no se esté emitiendo. */
@@ -1150,6 +1156,14 @@ private fun CameraUi.setFrame(fullSensor: Boolean, lifecycleOwner: LifecycleOwne
     restart(lifecycleOwner)
 }
 
+/** Activa o cambia el modo dual: la cámara inversa se compone sobre la principal. */
+private fun CameraUi.setDual(layout: DualLayout, lifecycleOwner: LifecycleOwner) {
+    if (dual == layout) return
+    dual = layout
+    saveTransmissionSettings()
+    restart(lifecycleOwner)
+}
+
 /** Fija el aumento sobre la lente abierta (0,5× … máximo del sensor). */
 private fun CameraUi.setZoomTo(ratio: Float) {
     zoom = ratio.coerceIn(minZoom, maxZoom)
@@ -1211,6 +1225,7 @@ private fun CameraUi.saveTransmissionSettings() {
         .putInt("quality_height", height)
         .putInt("quality_fps", fps)
         .putBoolean("full_sensor", fullSensor)
+        .putString("dual_layout", dual.name)
         .putBoolean("with_audio", withAudio)
         .putString("audio_source", audioSource.name)
         .putFloat("audio_gain", audioGain)
@@ -5176,6 +5191,32 @@ private fun NdiSettingsTab(
                 Text(
                     "16:9 recorta el sensor al formato de vídeo; 4:3 usa el sensor completo " +
                         "y muestra más plano arriba y abajo.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NdiGlass.Muted
+                )
+            }
+
+            GlassPanel(title = "Cámara dual") {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DualLayout.values().forEach { layout ->
+                        GlassChip(
+                            label = if (layout == DualLayout.OFF) "Apagado" else layout.label,
+                            active = camera.dual == layout
+                        ) { camera.setDual(layout, lifecycleOwner) }
+                    }
+                }
+                Text(
+                    if (camera.dual == DualLayout.OFF) {
+                        "Usa las dos cámaras a la vez en un mismo flujo NDI: la inversa " +
+                            "se compone sobre la principal. Si el equipo no lo admite, la " +
+                            "cámara sigue funcionando sola."
+                    } else {
+                        "La cámara inversa se dibuja ${camera.dual.label.lowercase()} sobre " +
+                            "la principal. La salida mantiene la resolución elegida."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = NdiGlass.Muted
                 )
