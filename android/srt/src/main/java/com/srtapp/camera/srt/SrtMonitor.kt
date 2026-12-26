@@ -472,12 +472,13 @@ private class SrtVideoDecoder(
         val target = rgba
         for (y in 0 until h) {
             val yRow = y * yPlane.rowStride
-            val uvRow = (y / 2) * uPlane.rowStride
+            val uvRowU = (y / 2) * uPlane.rowStride
+            val uvRowV = (y / 2) * vPlane.rowStride
             var at = y * w * 4
             for (x in 0 until w) {
                 val luma = yBuf.get(yRow + x * yPlane.pixelStride).toInt() and 0xFF
-                val u = (uBuf.get(uvRow + (x / 2) * uPlane.pixelStride).toInt() and 0xFF) - 128
-                val v = (vBuf.get(uvRow + (x / 2) * vPlane.pixelStride).toInt() and 0xFF) - 128
+                val u = (uBuf.get(uvRowU + (x / 2) * uPlane.pixelStride).toInt() and 0xFF) - 128
+                val v = (vBuf.get(uvRowV + (x / 2) * vPlane.pixelStride).toInt() and 0xFF) - 128
                 val c = if (luma < 16) 0 else luma - 16
                 val r = (298 * c + 409 * v + 128 shr 8).coerceIn(0, 255)
                 val g = (298 * c - 100 * u - 208 * v + 128 shr 8).coerceIn(0, 255)
