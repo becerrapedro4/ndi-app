@@ -795,11 +795,26 @@ public:
             snapshot = clients;
         }
         if (snapshot.empty()) return;
+        // SRT no parte los mensajes: hay que enviar trozos de como mucho el
+        // tamaño de carga del socket (LIVE usa 1316 bytes). Un bloque MPEG-TS
+        // completo supera ese límite y el envío fallaba sin mandar los cuadros.
+        constexpr size_t maxChunk = 1316;
         std::vector<SRTSOCKET> failed;
         for (SRTSOCKET client : snapshot) {
-            int sent = srt_sendmsg(client, reinterpret_cast<const char*>(data.data()),
-                                   static_cast<int>(data.size()), -1, false);
-            if (sent < 0) failed.push_back(client);
+            size_t offset = 0;
+            while (offset < data.size()) {
+                size_t chunk = std::min(maxChunk, data.size() - offset);
+                int sent = srt_sendmsg(client,
+                                       reinterpret_cast<const char*>(data.data()) + offset,
+                                       static_cast<int>(chunk), -1, false);
+                if (sent < 0) {
+                    LOGI("Envío SRT falló (%zu de %zu bytes): %s", offset, data.size(),
+                         srt_getlasterror_str());
+                    failed.push_back(client);
+                    break;
+                }
+                offset += static_cast<size_t>(sent);
+            }
         }
         if (!failed.empty()) {
             std::lock_guard<std::mutex> lock(clientsMutex);
