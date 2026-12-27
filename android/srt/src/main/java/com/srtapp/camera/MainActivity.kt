@@ -3937,7 +3937,7 @@ private fun MonitorTab(onMenu: () -> Unit) {
                             GlassChip("Parar", false, enabled = playing != null) {
                                 receiver.stop()
                                 playing = null
-                                frame = null
+                                stats = StreamStats()
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
