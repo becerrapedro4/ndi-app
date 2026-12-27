@@ -712,7 +712,7 @@ public:
                 clients.push_back(client);
                 clientCount = static_cast<int>(clients.size());
             }
-            LOGI("Receptor SRT conectado (%zu)", clients.size());
+
         }
         srt_close(listener);
     }
@@ -1050,10 +1050,7 @@ Java_com_srtapp_camera_srt_SrtNative_lastError(JNIEnv* env, jobject) {
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_srtapp_camera_srt_SrtNative_senderCreate(JNIEnv* env, jobject, jstring url) {
     std::string text = fromJava(env, url);
-    LOGI("senderCreate url=%s", text.c_str());
     SrtUrl parsed = parseUrl(text);
-    LOGI("senderCreate host=%s port=%d listener=%d latency=%d", parsed.host.c_str(),
-         parsed.port, parsed.listener ? 1 : 0, parsed.latencyMs);
     auto* sender = new Sender(parsed);
     {
         std::lock_guard<std::mutex> lock(registryMutex);

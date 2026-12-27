@@ -382,8 +382,6 @@ private class SrtVideoDecoder(
     private val targetRect = Rect()
     private var rgba = ByteArray(0)
     private var rgbaOut = ByteArray(0)
-    private var samples = 0
-    private var imageLogged = 0
 
     /** Serializa el cierre del lector con la pintura del último cuadro. */
     private val surfaceLock = Any()
@@ -398,13 +396,6 @@ private class SrtVideoDecoder(
     }
 
     fun submit(buffer: ByteArray, length: Int, ptsUs: Long) {
-        if (samples < 8) {
-            samples++
-            val hex = (0 until minOf(24, length)).joinToString(" ") {
-                "%02x".format(buffer[it].toInt() and 0xFF)
-            }
-            Log.i("SrtVideoDecoder", "frame len=$length csd=${this.csd != null} head=$hex")
-        }
         if (this.codec == null) {
             csd = H264.parameterSets(buffer, length)
             val size = H264.resolution(buffer, length) ?: return
@@ -505,18 +496,6 @@ private class SrtVideoDecoder(
         val yBuf = yPlane.buffer
         val uBuf = uPlane.buffer
         val vBuf = vPlane.buffer
-        if (imageLogged < 3) {
-            imageLogged++
-            Log.i(
-                "SrtVideoDecoder",
-                "imagen ${w}x$h Y(row=${yPlane.rowStride},px=${yPlane.pixelStride}," +
-                    "pos=${yBuf.position()},cap=${yBuf.capacity()}) " +
-                    "U(row=${uPlane.rowStride},px=${uPlane.pixelStride},pos=${uBuf.position()}," +
-                    "cap=${uBuf.capacity()},same=${uBuf === vBuf}) " +
-                    "V(row=${vPlane.rowStride},px=${vPlane.pixelStride},pos=${vBuf.position()}," +
-                    "cap=${vBuf.capacity()})"
-            )
-        }
         val needed = w * h * 4
         if (rgba.size < needed) rgba = ByteArray(needed)
         val target = rgba
