@@ -480,7 +480,7 @@ private class SrtVideoDecoder(
         val yBuf = yPlane.buffer
         val uBuf = uPlane.buffer
         val vBuf = vPlane.buffer
-        if (imageLogged < 3) {
+        if (imageLogged < 5) {
             imageLogged++
             Log.i(
                 "SrtVideoDecoder",
@@ -491,6 +491,11 @@ private class SrtVideoDecoder(
                     "V(row=${vPlane.rowStride},px=${vPlane.pixelStride},pos=${vBuf.position()}," +
                     "cap=${vBuf.capacity()})"
             )
+        }
+        if (imageLogged == 5) {
+            dumpGrid("Y", yBuf, yBuf.position(), yPlane.rowStride, yPlane.pixelStride, w, h)
+            dumpGrid("U", uBuf, uBuf.position(), uPlane.rowStride, uPlane.pixelStride, w / 2, h / 2)
+            dumpGrid("V", vBuf, vBuf.position(), vPlane.rowStride, vPlane.pixelStride, w / 2, h / 2)
         }
         val needed = w * h * 4
         if (rgba.size < needed) rgba = ByteArray(needed)
@@ -559,6 +564,34 @@ private class SrtVideoDecoder(
             bitmap
         }
         sink(output)
+    }
+
+    /** Volcado temporal: miniatura 60x34 del plano en hexadecimal, vía logcat. */
+    private fun dumpGrid(
+        tag: String,
+        buffer: ByteBuffer,
+        base: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        width: Int,
+        height: Int
+    ) {
+        val rows = 34
+        val cols = 60
+        val stepY = (height / rows).coerceAtLeast(1)
+        val stepX = (width / cols).coerceAtLeast(1)
+        val text = StringBuilder("grid $tag")
+        for (row in 0 until rows) {
+            text.setLength(0)
+            text.append("grid $tag $row ")
+            for (col in 0 until cols) {
+                val y = (row * stepY).coerceAtMost(height - 1)
+                val x = (col * stepX).coerceAtMost(width - 1)
+                val value = buffer.get(base + y * rowStride + x * pixelStride).toInt() and 0xFF
+                text.append("%02x".format(value))
+            }
+            Log.i("SrtVideoDecoder", text.toString())
+        }
     }
 
     fun close() {
