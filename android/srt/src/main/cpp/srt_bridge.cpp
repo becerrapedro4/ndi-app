@@ -687,6 +687,7 @@ public:
         if (srt_bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) ==
                 SRT_ERROR) {
             error = std::string("bind: ") + srt_getlasterror_str();
+            LOGI("Emisor: %s (puerto %d)", error.c_str(), url.port);
             srt_close(listener);
             return;
         }
@@ -1033,7 +1034,11 @@ Java_com_srtapp_camera_srt_SrtNative_lastError(JNIEnv* env, jobject) {
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_srtapp_camera_srt_SrtNative_senderCreate(JNIEnv* env, jobject, jstring url) {
-    SrtUrl parsed = parseUrl(fromJava(env, url));
+    std::string text = fromJava(env, url);
+    LOGI("senderCreate url=%s", text.c_str());
+    SrtUrl parsed = parseUrl(text);
+    LOGI("senderCreate host=%s port=%d listener=%d latency=%d", parsed.host.c_str(),
+         parsed.port, parsed.listener ? 1 : 0, parsed.latency);
     auto* sender = new Sender(parsed);
     {
         std::lock_guard<std::mutex> lock(registryMutex);

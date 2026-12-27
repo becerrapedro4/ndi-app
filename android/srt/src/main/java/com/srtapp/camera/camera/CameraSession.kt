@@ -597,13 +597,19 @@ class CameraSession(private val context: Context) {
 
     /** Crea la fuente SRT y empieza a enviar los frames de la vista previa. */
     fun startStreaming(): Boolean {
-        val req = request ?: run { onStatus?.invoke("Sin request"); return false }
+        val req = request ?: run {
+            Log.i(TAG, "startStreaming: sin request")
+            onStatus?.invoke("Sin request")
+            return false
+        }
         if (sender != null) return true
         if (!SrtNative.init()) {
+            Log.i(TAG, "startStreaming: init de SRT falló")
             onStatus?.invoke("El runtime de SRT no está disponible")
             return false
         }
         val newSender = SrtSender(req.srtName)
+        Log.i(TAG, "startStreaming: url=${newSender.url} valido=${newSender.isValid}")
         if (!newSender.isValid) {
             onStatus?.invoke("No se pudo crear la fuente SRT")
             return false
