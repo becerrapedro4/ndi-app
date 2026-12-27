@@ -384,18 +384,34 @@ struct TsFrame {
 class TsDemux {
 public:
     void feed(const uint8_t* data, size_t len, const std::function<void(TsFrame&&)>& sink) {
+        // SRT entrega bloques de tamaño arbitrario: el sobrante de un bloque se
+        // guarda y se une al siguiente. Sin esto se pierde el alineamiento de los
+        // paquetes de 188 bytes y la imagen sale cortada y con rayas.
+        rest_.insert(rest_.end(), data, data + len);
         size_t offset = 0;
-        while (offset + TS_PACKET <= len) {
-            if (data[offset] != 0x47) {
-                offset++;
+        while (rest_.size() - offset >= TS_PACKET) {
+            if (rest_[offset] != 0x47) {
+                // Resincroniza: busca un 0x47 que además tenga otro 188 bytes después.
+                size_t next = offset + 1;
+                while (next < rest_.size()) {
+                    if (rest_[next] == 0x47 &&
+                            (rest_.size() - next < TS_PACKET || rest_[next + TS_PACKET] == 0x47)) {
+                        break;
+                    }
+                    next++;
+                }
+                offset = next;
                 continue;
             }
-            parsePacket(data + offset, sink);
+            parsePacket(rest_.data() + offset, sink);
             offset += TS_PACKET;
         }
+        if (offset > 0) rest_.erase(rest_.begin(), rest_.begin() + offset);
     }
 
 private:
+    std::vector<uint8_t> rest_;
+
     int pmtPid_ = -1;
     int videoPid_ = -1;
     int audioPid_ = -1;
@@ -791,7 +807,8 @@ public:
                 continue;
             }
             connected = true;
-            std::vector<char> buffer(1500);
+            // Bloque amplio: srt_recvmsg trunca el mensaje si no cabe entero.
+            std::vector<char> buffer(64 * 1024);
             int64_t lastStats = 0;
             while (!closed) {
                 int read = srt_recvmsg(sock, buffer.data(), static_cast<int>(buffer.size()));

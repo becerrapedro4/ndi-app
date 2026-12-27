@@ -378,6 +378,7 @@ private class SrtVideoDecoder(
     private val sourceRect = Rect()
     private val targetRect = Rect()
     private var rgba = ByteArray(0)
+    private var rgbaOut = ByteArray(0)
 
     /** Serializa el cierre del lector con la pintura del último cuadro. */
     private val surfaceLock = Any()
@@ -470,27 +471,45 @@ private class SrtVideoDecoder(
         val needed = w * h * 4
         if (rgba.size < needed) rgba = ByteArray(needed)
         val target = rgba
+        // ByteBuffer.get(indice) usa el índice absoluto: hay que sumar la posición
+        // del plano. En semi-planar el plano V empieza en el byte 1 del búfer.
+        val yBase = yBuf.position()
+        val uBase = uBuf.position()
+        val vBase = vBuf.position()
         for (y in 0 until h) {
-            val yRow = y * yPlane.rowStride
-            val uvRowU = (y / 2) * uPlane.rowStride
-            val uvRowV = (y / 2) * vPlane.rowStride
+            val yRow = yBase + y * yPlane.rowStride
+            val uvRowU = uBase + (y / 2) * uPlane.rowStride
+            val uvRowV = vBase + (y / 2) * vPlane.rowStride
             var at = y * w * 4
             for (x in 0 until w) {
                 val luma = yBuf.get(yRow + x * yPlane.pixelStride).toInt() and 0xFF
                 val u = (uBuf.get(uvRowU + (x / 2) * uPlane.pixelStride).toInt() and 0xFF) - 128
                 val v = (vBuf.get(uvRowV + (x / 2) * vPlane.pixelStride).toInt() and 0xFF) - 128
                 val c = if (luma < 16) 0 else luma - 16
-                val r = (298 * c + 409 * v + 128 shr 8).coerceIn(0, 255)
-                val g = (298 * c - 100 * u - 208 * v + 128 shr 8).coerceIn(0, 255)
-                val b = (298 * c + 516 * u + 128 shr 8).coerceIn(0, 255)
-                target[at] = r.toByte()
+                val r = ((298 * c + 409 * v + 128) shr 8).coerceIn(0, 255)
+                val g = ((298 * c - 100 * u - 208 * v + 128) shr 8).coerceIn(0, 255)
+                val b = ((298 * c + 516 * u + 128) shr 8).coerceIn(0, 255)
+                // ARGB_8888 guarda los bytes como B, G, R, A.
+                target[at] = b.toByte()
                 target[at + 1] = g.toByte()
-                target[at + 2] = b.toByte()
+                target[at + 2] = r.toByte()
                 target[at + 3] = 0xFF.toByte()
                 at += 4
             }
         }
-        onRgba?.invoke(target, w, h)
+        onRgba?.let { callback ->
+            if (rgbaOut.size < needed) rgbaOut = ByteArray(needed)
+            val out = rgbaOut
+            var index = 0
+            while (index < needed) {
+                out[index] = target[index + 2]
+                out[index + 1] = target[index + 1]
+                out[index + 2] = target[index]
+                out[index + 3] = target[index + 3]
+                index += 4
+            }
+            callback(out, w, h)
+        }
         val sink = onFrame ?: return
         val full = reusableBitmap(source, w, h) { source = it }
         full.copyPixelsFromBuffer(ByteBuffer.wrap(target, 0, needed))
