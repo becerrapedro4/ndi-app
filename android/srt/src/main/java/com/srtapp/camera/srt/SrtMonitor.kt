@@ -108,13 +108,14 @@ class SrtReceiverController {
         maxHeight: () -> Int = { 0 },
         onFrame: ((Bitmap) -> Unit)? = null,
         onAudio: ((pcm: FloatArray, samples: Int, channels: Int, sampleRate: Int) -> Unit)? = null,
-        onStats: (StreamStats) -> Unit = {}
+        onStats: (StreamStats) -> Unit = {},
+        surface: (() -> android.view.Surface?)? = null
     ) {
         releasePrevious()
         val myGeneration = ++generation
 
         val buffer = ByteArray(4 * 1024 * 1024)
-        val video = SrtVideoDecoder(maxHeight, onFrame) { rgba, width, height ->
+        val video = SrtVideoDecoder(maxHeight, onFrame, surface = surface) { rgba, width, height ->
             onRgbaFrame?.invoke(rgba, width, height)
         }
         val audio = SrtAudioDecoder { pcm, samples, channels, rate ->
@@ -363,6 +364,7 @@ class SrtReceiverController {
 private class SrtVideoDecoder(
     private val maxHeight: () -> Int,
     private val onFrame: ((Bitmap) -> Unit)?,
+    private val surface: (() -> android.view.Surface?)? = null,
     private val onRgba: ((ByteArray, Int, Int) -> Unit)? = null
 ) {
 
@@ -426,6 +428,19 @@ private class SrtVideoDecoder(
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
             csd?.let { format.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+            // Con una superficie propia el decodificador pinta el cuadro y no
+            // hay que leer píxeles: en algunos teléfonos el búfer de salida
+            // está comprimido o en mosaicos y leerlo da basura.
+            val direct = surface?.invoke()
+            if (direct != null) {
+                val created = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                created.configure(format, direct, null, 0)
+                created.start()
+                codec = created
+                this.width = width
+                this.height = height
+                return@runCatching true
+            }
             val thread = HandlerThread("srt-decoder-surface").apply { start() }
             surfaceThread = thread
             val imageReader = ImageReader.newInstance(
@@ -462,6 +477,16 @@ private class SrtVideoDecoder(
         val info = MediaCodec.BufferInfo()
         while (true) {
             val index = codec.dequeueOutputBuffer(info, 0)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val out = codec.outputFormat
+                val w = out.getInteger(MediaFormat.KEY_WIDTH)
+                val h = out.getInteger(MediaFormat.KEY_HEIGHT)
+                if (w > 0 && h > 0) {
+                    width = w
+                    height = h
+                }
+                continue
+            }
             if (index < 0) break
             // Decodificando a superficie hay que pintar siempre: info.size llega
             // en 0 y, si se libera sin pintar, la superficie nunca se actualiza
@@ -480,7 +505,7 @@ private class SrtVideoDecoder(
         val yBuf = yPlane.buffer
         val uBuf = uPlane.buffer
         val vBuf = vPlane.buffer
-        if (imageLogged < 5) {
+        if (imageLogged < 3) {
             imageLogged++
             Log.i(
                 "SrtVideoDecoder",
@@ -491,11 +516,6 @@ private class SrtVideoDecoder(
                     "V(row=${vPlane.rowStride},px=${vPlane.pixelStride},pos=${vBuf.position()}," +
                     "cap=${vBuf.capacity()})"
             )
-        }
-        if (imageLogged == 5) {
-            dumpGrid("Y", yBuf, yBuf.position(), yPlane.rowStride, yPlane.pixelStride, w, h)
-            dumpGrid("U", uBuf, uBuf.position(), uPlane.rowStride, uPlane.pixelStride, w / 2, h / 2)
-            dumpGrid("V", vBuf, vBuf.position(), vPlane.rowStride, vPlane.pixelStride, w / 2, h / 2)
         }
         val needed = w * h * 4
         if (rgba.size < needed) rgba = ByteArray(needed)
@@ -564,34 +584,6 @@ private class SrtVideoDecoder(
             bitmap
         }
         sink(output)
-    }
-
-    /** Volcado temporal: miniatura 60x34 del plano en hexadecimal, vía logcat. */
-    private fun dumpGrid(
-        tag: String,
-        buffer: ByteBuffer,
-        base: Int,
-        rowStride: Int,
-        pixelStride: Int,
-        width: Int,
-        height: Int
-    ) {
-        val rows = 34
-        val cols = 60
-        val stepY = (height / rows).coerceAtLeast(1)
-        val stepX = (width / cols).coerceAtLeast(1)
-        val text = StringBuilder("grid $tag")
-        for (row in 0 until rows) {
-            text.setLength(0)
-            text.append("grid $tag $row ")
-            for (col in 0 until cols) {
-                val y = (row * stepY).coerceAtMost(height - 1)
-                val x = (col * stepX).coerceAtMost(width - 1)
-                val value = buffer.get(base + y * rowStride + x * pixelStride).toInt() and 0xFF
-                text.append("%02x".format(value))
-            }
-            Log.i("SrtVideoDecoder", text.toString())
-        }
     }
 
     fun close() {

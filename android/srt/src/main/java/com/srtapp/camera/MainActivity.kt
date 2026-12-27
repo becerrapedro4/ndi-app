@@ -3549,9 +3549,9 @@ private fun MonitorTab(onMenu: () -> Unit) {
     val scope = rememberCoroutineScope()
     val receiver = remember { SrtReceiverController() }
     var playing by remember { mutableStateOf<SrtSource?>(null) }
-    var frame by remember { mutableStateOf<Bitmap?>(null) }
     var audio by remember { mutableStateOf(true) }
-    var frameSeq by remember { mutableIntStateOf(0) }
+    // El decodificador pinta en esta superficie: no hay copia de píxeles.
+    var videoSurface by remember { mutableStateOf<android.view.Surface?>(null) }
     var fullscreen by remember { mutableStateOf(false) }
     var clean by rememberSaveable { mutableStateOf(false) }
     var cleanHint by remember { mutableStateOf(false) }
@@ -3586,11 +3586,8 @@ private fun MonitorTab(onMenu: () -> Unit) {
             audioEnabled = { audio },
             lowBandwidth = reduced,
             maxHeight = { rxHeightLimit.get() },
-            onFrame = { bitmap ->
-                frame = bitmap
-                frameSeq++
-            },
-            onStats = { values -> stats = values }
+            onStats = { values -> stats = values },
+            surface = { videoSurface }
         )
     }
 
@@ -3703,15 +3700,21 @@ private fun MonitorTab(onMenu: () -> Unit) {
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    val current = frame
-                    val tick = frameSeq
-                    if (current != null) {
-                        AndroidView(
-                            factory = { ctx -> SrtVideoView(ctx) },
-                            update = { view -> if (tick >= 0) view.setFrame(current) },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
+                    // La imagen va directa a la superficie del decodificador, con
+                    // la proporción del flujo para no deformarla.
+                    MonitorSurface(
+                        onSurface = { videoSurface = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(
+                                if (stats.width > 0 && stats.height > 0) {
+                                    stats.width.toFloat() / stats.height
+                                } else {
+                                    16f / 9f
+                                }
+                            )
+                    )
+                    if (playing == null || stats.width == 0) {
                         Text("Sin señal", color = Color(0xFF6B7785))
                     }
                     if (!clean && !pipActive.value) {
@@ -4099,6 +4102,39 @@ private class CameraPreviewView(context: Context) : android.view.View(context) {
 }
 
 /** Vista simple que dibuja el frame SRT escalado y centrado. */
+/** Superficie donde el decodificador pinta el flujo, sin copia de píxeles. */
+@Composable
+private fun MonitorSurface(
+    onSurface: (android.view.Surface?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        factory = { ctx ->
+            android.view.SurfaceView(ctx).apply {
+                holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                        onSurface(holder.surface)
+                    }
+
+                    override fun surfaceChanged(
+                        holder: android.view.SurfaceHolder,
+                        format: Int,
+                        width: Int,
+                        height: Int
+                    ) {
+                        onSurface(holder.surface)
+                    }
+
+                    override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                        onSurface(null)
+                    }
+                })
+            }
+        },
+        modifier = modifier
+    )
+}
+
 private class SrtVideoView(context: Context) : android.view.View(context) {
 
     private var bitmap: Bitmap? = null
