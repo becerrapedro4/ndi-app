@@ -561,6 +561,7 @@ public:
     std::deque<TsFrame> queue;
     std::thread muxThread;
     std::thread acceptThread;
+    std::thread connectThread;
     std::mutex clientsMutex;
     std::vector<SRTSOCKET> clients;
     std::atomic<int> clientCount{0};
@@ -579,6 +580,7 @@ public:
         queueCv.notify_all();
         if (muxThread.joinable()) muxThread.join();
         if (acceptThread.joinable()) acceptThread.join();
+        if (connectThread.joinable()) connectThread.join();
         {
             std::lock_guard<std::mutex> lock(clientsMutex);
             for (SRTSOCKET sock : clients) srt_close(sock);
@@ -608,8 +610,61 @@ public:
     }
 
     void start() {
+        // En modo listener el emisor espera que el receptor llame; en modo caller
+        // es el emisor el que llama y se reconecta si el receptor se cae.
         if (url.listener) acceptThread = std::thread([this] { acceptLoop(); });
+        else connectThread = std::thread([this] { connectLoop(); });
         muxThread = std::thread([this] { muxLoop(); });
+    }
+
+    void connectLoop() {
+        while (!closed) {
+            SRTSOCKET sock = srt_create_socket();
+            if (sock == SRT_INVALID_SOCK) {
+                error = std::string("no se pudo crear el socket SRT: ") +
+                        srt_getlasterror_str();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+            configureSocket(sock, url);
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(static_cast<uint16_t>(url.port));
+            if (inet_pton(AF_INET, url.host.c_str(), &address.sin_addr) != 1) {
+                error = "dirección SRT inválida";
+                srt_close(sock);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+            if (srt_connect(sock, reinterpret_cast<sockaddr*>(&address),
+                            sizeof(address)) == SRT_ERROR) {
+                error = std::string("connect: ") + srt_getlasterror_str();
+                srt_close(sock);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+            error.clear();
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex);
+                clients.push_back(sock);
+                clientCount = static_cast<int>(clients.size());
+            }
+            LOGI("Conectado al receptor SRT %s:%d", url.host.c_str(), url.port);
+            while (!closed) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                std::lock_guard<std::mutex> lock(clientsMutex);
+                if (std::find(clients.begin(), clients.end(), sock) == clients.end()) break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex);
+                auto it = std::find(clients.begin(), clients.end(), sock);
+                if (it != clients.end()) {
+                    srt_close(sock);
+                    clients.erase(it);
+                }
+                clientCount = static_cast<int>(clients.size());
+            }
+        }
     }
 
     void acceptLoop() {

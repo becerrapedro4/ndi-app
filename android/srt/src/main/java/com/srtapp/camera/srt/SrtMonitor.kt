@@ -463,8 +463,10 @@ private class SrtVideoDecoder(
         while (true) {
             val index = codec.dequeueOutputBuffer(info, 0)
             if (index < 0) break
-            val render = info.size != 0
-            codec.releaseOutputBuffer(index, render)
+            // Decodificando a superficie hay que pintar siempre: info.size llega
+            // en 0 y, si se libera sin pintar, la superficie nunca se actualiza
+            // y el visor muestra basura verde.
+            codec.releaseOutputBuffer(index, true)
         }
     }
 
@@ -484,8 +486,10 @@ private class SrtVideoDecoder(
                 "SrtVideoDecoder",
                 "imagen ${w}x$h Y(row=${yPlane.rowStride},px=${yPlane.pixelStride}," +
                     "pos=${yBuf.position()},cap=${yBuf.capacity()}) " +
-                    "U(row=${uPlane.rowStride},px=${uPlane.pixelStride},pos=${uBuf.position()}) " +
-                    "V(row=${vPlane.rowStride},px=${vPlane.pixelStride},pos=${vBuf.position()})"
+                    "U(row=${uPlane.rowStride},px=${uPlane.pixelStride},pos=${uBuf.position()}," +
+                    "cap=${uBuf.capacity()},same=${uBuf === vBuf}) " +
+                    "V(row=${vPlane.rowStride},px=${vPlane.pixelStride},pos=${vBuf.position()}," +
+                    "cap=${vBuf.capacity()})"
             )
         }
         val needed = w * h * 4
